@@ -10,3 +10,5 @@ known-first-party = ["jobs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Lets tests import the `jobs` package from the repository root.
+pythonpath = ["."]

@@ -1,0 +1,262 @@
+# Local lakehouse platform: S3-compatible storage + Iceberg REST catalog + Trino,
+# plus Spark Connect and Airflow for batch work.
+#
+# Profiles (set COMPOSE_PROFILES in .env):
+#   (always)  object-store, storage-init, iceberg-rest, trino
+#   batch     spark, airflow-*            -> Project 1 (weeks 1-5)
+#   stream    reserved for Kafka/Debezium/Flink/ClickHouse -> Project 2 (week 6+)
+#
+# Every port is bound to 127.0.0.1, so nothing is reachable from your network.
+
+name: lakehouse-platform
+
+x-s3-credentials: &s3-credentials
+  AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+  AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  # Recent AWS SDKs send extra checksums by default; S3-compatible stores may reject them.
+  AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+  AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+
+x-airflow-common: &airflow-common
+  profiles: [batch]
+  build: ./infra/airflow
+  image: lakehouse-platform/airflow:3.3.2
+  environment: &airflow-env
+    <<: *s3-credentials
+    AWS_ENDPOINT_URL: http://object-store:9000
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in .env}@airflow-db/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}
+    AIRFLOW__API_AUTH__JWT_ISSUER: airflow
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # Read by DAG code
+    SPARK_REMOTE: sc://spark:15002
+    TRINO_HOST: trino
+    TRINO_PORT: "8080"
+    PYTHONPATH: /opt/platform
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./jobs:/opt/platform/jobs:ro
+    - airflow-logs:/opt/airflow/logs
+  user: "${AIRFLOW_UID:-50000}:0"
+  restart: unless-stopped
+  depends_on: &airflow-depends-on
+    airflow-db:
+      condition: service_healthy
+
+services:
+  # ---------------------------------------------------------------- core lakehouse
+  object-store:
+    image: rustfs/rustfs:1.0.6
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    ports:
+      - "127.0.0.1:9000:9000" # S3 API
+      - "127.0.0.1:9001:9001" # web console
+    volumes:
+      - object-store-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  # Creates the buckets once, then exits. Uses only the S3 API, so it works with any store.
+  storage-init:
+    image: amazon/aws-cli:2.42.1
+    depends_on:
+      - object-store
+    environment:
+      <<: *s3-credentials
+      AWS_ENDPOINT_URL: http://object-store:9000
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        attempts=0
+        until aws s3api list-buckets > /dev/null 2>&1; do
+          attempts=$$((attempts + 1))
+          if [ "$$attempts" -ge 60 ]; then
+            echo "object storage not reachable after 2 minutes:" >&2
+            aws s3api list-buckets
+            exit 1
+          fi
+          echo "waiting for object storage..."
+          sleep 2
+        done
+        for bucket in raw warehouse; do
+          if aws s3api head-bucket --bucket "$$bucket" > /dev/null 2>&1; then
+            echo "bucket $$bucket already exists"
+          else
+            aws s3 mb "s3://$$bucket" || exit 1
+          fi
+        done
+    restart: "no"
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    # Root so the catalog can write its SQLite file to the named volume (local dev only).
+    user: "0:0"
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *s3-credentials
+      CATALOG_URI: jdbc:sqlite:/var/lib/iceberg-rest/catalog.db
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://object-store:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports:
+      - "127.0.0.1:8181:8181"
+    volumes:
+      - iceberg-catalog:/var/lib/iceberg-rest
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8181/v1/config"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+    restart: unless-stopped
+
+  trino:
+    image: trinodb/trino:484
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+    ports:
+      - "127.0.0.1:8090:8080"
+    volumes:
+      - ./infra/trino/catalog/lake.properties:/etc/trino/catalog/lake.properties:ro
+    # The JVM takes 80% of this limit as heap.
+    mem_limit: 4g
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- batch: compute
+  spark:
+    profiles: [batch]
+    build: ./infra/spark
+    image: lakehouse-platform/spark:4.0.1
+    command: ["/opt/spark/sbin/start-connect-server.sh"]
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+    environment:
+      <<: *s3-credentials
+      SPARK_NO_DAEMONIZE: "true" # keep the server in the foreground so logs go to `docker compose logs`
+      SPARK_LOG_DIR: /tmp/spark-logs
+      SPARK_PID_DIR: /tmp
+    ports:
+      - "127.0.0.1:15002:15002" # Spark Connect (gRPC)
+      - "127.0.0.1:4040:4040" # Spark UI
+    volumes:
+      - ./infra/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/15002"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    mem_limit: 6g
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- batch: orchestration
+  airflow-db:
+    profiles: [batch]
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in .env}
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  # Migrates the metadata DB and creates the admin user, then exits.
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        /entrypoint airflow version
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}
+    user: "0:0"
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  object-store-data:
+  iceberg-catalog:
+  airflow-db:
+  airflow-logs:

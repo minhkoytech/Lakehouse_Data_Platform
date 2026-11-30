@@ -1,0 +1,5 @@
+# Files run inside Linux containers must keep LF line endings, even on Windows checkouts.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.jar binary
+*.png binary

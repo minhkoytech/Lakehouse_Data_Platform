@@ -1,0 +1,5 @@
+# Thin Spark Connect client (no JVM). Keep it on the same version as the Spark server
+# in infra/spark/Dockerfile.
+pyspark-client==4.0.1
+# Same version as the Airflow 3.3.2 constraints file.
+trino==0.339.0

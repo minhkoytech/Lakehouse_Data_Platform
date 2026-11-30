@@ -1,0 +1,5 @@
+# Local tooling, and Spark from your laptop. Not needed to run the platform itself.
+# Keep pyspark-client on the same version as the Spark server (infra/spark/Dockerfile).
+pyspark-client==4.0.1
+ruff==0.17.6
+pytest>=8

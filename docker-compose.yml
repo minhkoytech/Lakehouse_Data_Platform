@@ -113,7 +113,10 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *s3-credentials
-      CATALOG_URI: jdbc:sqlite:/var/lib/iceberg-rest/catalog.db
+      # SQLite allows one writer at a time: use a single JDBC connection and wait on locks,
+      # otherwise parallel commits fail with SQLITE_BUSY.
+      CATALOG_URI: jdbc:sqlite:/var/lib/iceberg-rest/catalog.db?busy_timeout=30000
+      CATALOG_CLIENTS: "1"
       CATALOG_WAREHOUSE: s3://warehouse/
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
       CATALOG_S3_ENDPOINT: http://object-store:9000

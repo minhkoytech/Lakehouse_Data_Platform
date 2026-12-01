@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 
 from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql.types import (
     BooleanType,
     LongType,
@@ -61,9 +63,19 @@ PARTITIONED BY (hours(ingest_hour))
 """
 
 
-def ensure_table(spark: SparkSession) -> None:
-    spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.bronze")
-    spark.sql(CREATE_TABLE)
+def ensure_table(spark: SparkSession, attempts: int = 3) -> None:
+    # Hourly runs execute in parallel (backfill + schedule). Two runs can race on
+    # CREATE ... IF NOT EXISTS: the catalog creates the object for one and returns an error to
+    # the other, although the object now exists. Retrying turns the race into a no-op.
+    for attempt in range(1, attempts + 1):
+        try:
+            spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.bronze")
+            spark.sql(CREATE_TABLE)
+            return
+        except Exception:
+            if attempt == attempts:
+                raise
+            time.sleep(2 * attempt)
 
 
 def read_raw(spark: SparkSession, hour: datetime) -> DataFrame:
@@ -81,18 +93,36 @@ def load_bronze(spark: SparkSession, hour: datetime) -> dict:
     Returns {"rows": <rows written>, "corrupt": <lines that were not valid JSON>}.
     """
     ensure_table(spark)
-    # TODO 1: raw = read_raw(spark, hour), then count all lines and corrupt lines in ONE agg,
-    #         e.g. raw.agg(F.count("*"), F.count("id"), F.count("_corrupt_record")).
-    #         (Spark refuses a query whose only referenced column is _corrupt_record.)
-    # TODO 2: Build `bronze` from the rows where _corrupt_record is null, with the columns of
-    #         CREATE_TABLE in that order: id -> event_id, type -> event_type,
-    #         actor.id -> actor_id, actor.login -> actor_login, repo.id -> repo_id, ...
-    #         Lineage columns:
-    #           ingest_hour = F.lit(hour)
-    #           source_file = F.col("_metadata.file_path")
-    #           ingested_at = F.current_timestamp()
-    # TODO 3: bronze.writeTo(BRONZE_TABLE).overwritePartitions()
-    #         Only the partition of `hour` is replaced, so re-running an hour never duplicates
-    #         rows. Careful: an empty DataFrame replaces nothing (old rows stay).
-    # TODO 4: Return {"rows": ..., "corrupt": ...}.
-    raise NotImplementedError("load_bronze: see the TODOs in jobs/gharchive/bronze.py")
+    raw = read_raw(spark, hour)
+
+    # One pass for both counts. Spark refuses a query whose only referenced column is
+    # _corrupt_record, so count("id") rides along.
+    stats = raw.agg(
+        F.count("*").alias("lines"),
+        F.count("id").alias("with_id"),
+        F.count("_corrupt_record").alias("corrupt"),
+    ).first()
+    rows = stats["lines"] - stats["corrupt"]
+    if rows == 0:
+        # overwritePartitions() with no rows replaces nothing, so stale rows would survive.
+        raise RuntimeError(f"no valid events in {raw_key(hour)}; refusing to write an empty hour")
+
+    bronze = raw.where(F.col("_corrupt_record").isNull()).select(
+        F.col("id").alias("event_id"),
+        F.col("type").alias("event_type"),
+        F.col("actor.id").alias("actor_id"),
+        F.col("actor.login").alias("actor_login"),
+        F.col("repo.id").alias("repo_id"),
+        F.col("repo.name").alias("repo_name"),
+        F.col("org.login").alias("org_login"),
+        F.col("public").alias("is_public"),
+        F.col("created_at"),
+        F.col("payload"),
+        F.lit(hour).cast("timestamp").alias("ingest_hour"),
+        F.col("_metadata.file_path").alias("source_file"),
+        F.current_timestamp().alias("ingested_at"),
+    )
+    # Dynamic overwrite: only the partition of `hour` is replaced, so re-running an hour
+    # never duplicates rows.
+    bronze.writeTo(BRONZE_TABLE).overwritePartitions()
+    return {"rows": rows, "corrupt": stats["corrupt"]}

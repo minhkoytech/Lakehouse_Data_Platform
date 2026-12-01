@@ -83,6 +83,46 @@ pip install -r requirements-dev.txt
 python -c "from jobs.common.spark import get_spark; get_spark().sql('SHOW NAMESPACES').show()"
 ```
 
+## Pipeline: GH Archive to bronze
+
+[GH Archive](https://www.gharchive.org/) publishes every public GitHub event as one gzipped
+JSON file per hour. The `gharchive_ingest` DAG runs hourly, in three tasks:
+
+1. **download**: fetch the file and land it untouched in `s3://raw/gharchive/date=.../hour=.../`.
+   The task counts the lines and rejects truncated gzip files.
+2. **load**: Spark reads it with a fixed envelope schema and writes `lake.bronze.gh_events`.
+   `payload` stays raw JSON text, because its shape differs per event type and has changed over
+   the years. The table is partitioned by `hours(ingest_hour)`, and each run replaces only its
+   own partition (`overwritePartitions()`), so re-running an hour never duplicates rows.
+3. **check**: Trino compares bronze with the download. Row counts must match, and event ids
+   must be unique and non-null.
+
+The schedule uses `CronDataIntervalTimetable`, because Airflow 3 cron schedules have no data
+interval by default. Files appear about 65 minutes after the hour starts, so early attempts
+404 and the task retries.
+
+### First backfill: 2026-11-29, 24 hours
+
+| Metric | Value |
+|---|---|
+| Events | 97,343 (3,784 to 4,531 per hour) |
+| Raw files | about 125 MB of gzip |
+| Bronze | about 118 MB of Parquet, 1 file per hour |
+| Duplicate event ids | 0, including after re-running an hour |
+| Task time per hour | download 2.5 s, load 3.0 s, check 0.7 s on average |
+| Whole day | 24 runs in about 80 s (3 runs in parallel) |
+
+Recent GH Archive files are small: about 5 MB per hour in November 2026, against about
+150 MB per hour in November 2024, and they no longer contain `PushEvent`. Recent hours are used
+for development, and a 2024 window is planned for scale tests.
+
+Re-run any window (one backfill per DAG at a time):
+
+```bash
+docker compose exec airflow-scheduler airflow backfill create --dag-id gharchive_ingest \
+  --from-date 2026-11-29T00:00:00 --to-date 2026-11-29T23:00:00 --reprocess-behavior completed
+```
+
 ## Profiles
 
 `COMPOSE_PROFILES` in `.env` decides which optional services start:
@@ -96,6 +136,8 @@ python -c "from jobs.common.spark import get_spark; get_spark().sql('SHOW NAMESP
 - **Iceberg REST catalog.** Every engine shares one catalog over HTTP, with no Hive Metastore.
   The Apache Iceberg REST fixture image is backed by SQLite, which is enough for one laptop. In
   production, Apache Polaris, Lakekeeper, AWS Glue or Unity Catalog would take its place.
+  SQLite allows one writer at a time, so the catalog uses a single JDBC connection with a busy
+  timeout. Without them, parallel hourly runs failed with `SQLITE_BUSY`.
 - **RustFS instead of MinIO.** MinIO's community edition went source-only, and its repository
   was archived in April 2026. Every component uses the plain S3 API, so switching the storage
   only means changing an endpoint and credentials.
@@ -134,7 +176,7 @@ tests/               DAG integrity tests (run in CI)
 ## Roadmap
 
 - [x] Base environment running locally, smoke test green
-- [ ] Ingest GitHub Archive hourly files into `raw`, then the bronze layer
+- [x] Ingest GitHub Archive hourly files into `raw`, then the bronze layer
 - [ ] Silver and gold layers with dbt, SCD Type 2 and data tests
 - [ ] Backfill, compaction and benchmarks
 - [ ] E-wallet CDC streaming: Debezium, Kafka, Flink, ClickHouse

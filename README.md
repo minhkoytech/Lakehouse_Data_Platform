@@ -5,7 +5,8 @@ storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Co
 
 > **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
 > dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
-> of 2024 data ([benchmarks](benchmarks/README.md)). Next: an e-wallet CDC streaming pipeline.
+> of 2024 data ([benchmarks](benchmarks/README.md)). **In progress: e-wallet CDC streaming**
+> (Postgres to Debezium to Kafka with Avro is running; Flink and ClickHouse are next).
 
 ## Architecture
 
@@ -33,6 +34,11 @@ flowchart LR
 | `trino` | SQL engine for the Iceberg catalog `lake` | http://localhost:8090 |
 | `spark` | Spark Connect server with Iceberg and S3A | `sc://localhost:15002`, UI http://localhost:4040 |
 | `airflow-*` | API server and UI, scheduler, DAG processor, Postgres metadata DB | http://localhost:8080 |
+| `wallet-db` | E-wallet Postgres (profile `stream`), logical replication on | `localhost:5433`, user `wallet` |
+| `redpanda` | Kafka API broker with a Confluent-compatible schema registry | Kafka `localhost:19092`, registry http://localhost:18081 |
+| `redpanda-console` | Topics, messages (Avro decoded) and schemas in the browser | http://localhost:8085 |
+| `debezium` | Kafka Connect with the Debezium Postgres connector | REST http://localhost:8083 |
+| `wallet-generator` | Synthetic wallet traffic, 20 operations per second by default | |
 
 Logins are in `.env`: the S3 keys for the RustFS console, and `AIRFLOW_ADMIN_USER` /
 `AIRFLOW_ADMIN_PASSWORD` for Airflow.
@@ -193,13 +199,70 @@ pipeline in 20 minutes. Highlights from [benchmarks/README.md](benchmarks/README
 | Events of one repository | 0.487 s, 40.7 MB read | 0.119 s, 7.5 MB read |
 | Top repositories of the day | 0.395 s from silver | 0.069 s from gold |
 
+## Project 2: e-wallet CDC (in progress)
+
+A simulated e-wallet writes to Postgres. Debezium captures every row change from the
+write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry.
+
+```mermaid
+flowchart LR
+    GEN["wallet-generator<br/>top-ups, P2P, payments, refunds"] --> PG[("wallet-db<br/>Postgres, wal_level=logical")]
+    PG -- "pgoutput, slot wallet_cdc" --> DBZ["Debezium<br/>Kafka Connect"]
+    DBZ -- "Avro change events" --> RP["Redpanda<br/>wallet.public.* topics"]
+    DBZ -- schemas --> SR["Schema registry<br/>(BACKWARD)"]
+```
+
+**The source system behaves like a wallet backend** (`wallet/`):
+
+- Tables `users`, `wallets`, `merchants`, `transactions` and `ledger_entries`
+  (`wallet/initdb/00-schema.sql`). Money is VND in `NUMERIC(18,0)`, never floating point. A
+  `CHECK` keeps balances non-negative.
+- Every operation is one database transaction: a `pending` row, balance updates, ledger lines,
+  then `succeeded` or `failed` (`insufficient_funds`). The debit checks and updates the balance
+  in one statement, so two requests cannot both spend the same money.
+- **Double-entry ledger:** each succeeded transaction writes lines that sum to zero, and every
+  wallet balance equals the sum of its ledger lines (`wallet/sql/ledger_checks.sql`).
+- **Idempotency keys:** about 2% of requests are sent twice, as a client retry would. The
+  unique index turns the second one into a no-op.
+
+**CDC choices:**
+
+- `pgoutput` with a publication created by the table owner. The Debezium role only has
+  `LOGIN REPLICATION` and `SELECT` (least privilege).
+- `REPLICA IDENTITY FULL` on `wallets` and `transactions`, so an update event carries the full
+  row before and after (for example the balance before and after a payment).
+- `decimal.handling.mode=precise`, so amounts stay exact decimals in Avro.
+- The connector config references `${env:DEBEZIUM_DB_PASSWORD}`, which Kafka Connect resolves
+  in the worker. The password never goes through the REST API.
+- Avro through the Confluent converter, added to the Debezium image (`infra/debezium/`), and
+  Redpanda's Confluent-compatible registry. Flink can then read the topics with its
+  `debezium-avro-confluent` format.
+
+**Verified so far:**
+
+| Check | Result |
+|---|---|
+| Row counts | `ledger_entries`: 5,412 rows in Postgres, 5,412 messages in Kafka |
+| Ledger invariants | 0 unbalanced transactions, 0 wallets whose balance differs from the ledger |
+| Schema evolution under traffic (`wallet/drills/schema_evolution.sql`) | `ADD COLUMN channel`: registry moved to version 2 under BACKWARD compatibility, connector kept running |
+| `kill -9` of Kafka Connect for 60 s under traffic | No loss: 11,846 ledger rows in Postgres = 11,846 distinct keys in Kafka. 100 events were replayed (at-least-once), so consumers must upsert by key. The replication slot held 2.4 MB of WAL meanwhile and caught up |
+
+Run it (the CDC services need about 3 GB of RAM; stop the batch services if memory is tight):
+
+```bash
+docker compose stop spark airflow-apiserver airflow-scheduler airflow-dag-processor
+docker compose --profile stream up -d --build wallet-db redpanda redpanda-console debezium wallet-cdc-init wallet-generator
+docker compose --profile stream logs -f wallet-cdc-init   # "connector wallet-cdc is RUNNING"
+```
+
 ## Profiles
 
 `COMPOSE_PROFILES` in `.env` decides which optional services start:
 
 - Empty: only the core services (storage, catalog and Trino).
 - `batch`: core plus Spark and Airflow. This is the default.
-- `stream`: Kafka, Debezium, Flink and ClickHouse. It arrives with the streaming project.
+- `stream`: the e-wallet CDC services (Postgres, Redpanda, Console, Debezium, generator). Flink
+  and ClickHouse will join it. Use `COMPOSE_PROFILES=batch,stream` to run everything.
 
 ## Design decisions
 
@@ -235,6 +298,8 @@ infra/trino/         Trino catalog config
 infra/airflow/       Airflow image, extra Python packages and a dbt virtualenv
 dbt/                 dbt project: silver and gold models, tests
 benchmarks/          query benchmark script, results and write-up
+wallet/              e-wallet schema, traffic generator, Debezium connector config, drills
+infra/debezium/      Kafka Connect image: Debezium plus the Confluent Avro converter
 tests/               DAG integrity tests (run in CI)
 .github/workflows/   CI: ruff, compose validation, DAG tests
 ```
@@ -254,5 +319,8 @@ tests/               DAG integrity tests (run in CI)
 - [x] Ingest GitHub Archive hourly files into `raw`, then the bronze layer
 - [x] Silver and gold layers with dbt, SCD Type 2 and data tests
 - [x] Backfill, compaction and benchmarks
-- [ ] E-wallet CDC streaming: Debezium, Kafka, Flink, ClickHouse
+- [x] E-wallet source system and CDC: Postgres, Debezium, Kafka (Redpanda), Avro, schema registry
+- [ ] Flink: CDC to Iceberg (upserts and deletes), real-time payment volume to ClickHouse and Grafana
+- [ ] Fraud rules and daily ledger reconciliation
+- [ ] Failure drills and load test for the streaming path
 - [ ] Observability, lineage, data contracts, Kubernetes

@@ -4,7 +4,7 @@
 # Profiles (set COMPOSE_PROFILES in .env):
 #   (always)  object-store, storage-init, iceberg-rest, trino
 #   batch     spark, airflow-*            -> Project 1 (weeks 1-5)
-#   stream    reserved for Kafka/Debezium/Flink/ClickHouse -> Project 2 (week 6+)
+#   stream    wallet-db, redpanda, redpanda-console, debezium, wallet-* -> Project 2 (week 6+)
 #
 # Every port is bound to 127.0.0.1, so nothing is reachable from your network.
 
@@ -265,8 +265,142 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
+  # ---------------------------------------------------------------- stream: e-wallet CDC
+  # Source OLTP database. Logical decoding feeds Debezium through the wallet_cdc publication.
+  wallet-db:
+    profiles: [stream]
+    image: postgres:16.16-alpine
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_wal_senders=4",
+              "-c", "max_replication_slots=4"]
+    environment:
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: ${WALLET_DB_PASSWORD:?set WALLET_DB_PASSWORD in .env}
+      POSTGRES_DB: wallet
+      # Read by wallet/initdb/10-debezium-user.sh on first start.
+      DEBEZIUM_PASSWORD: ${DEBEZIUM_DB_PASSWORD:?set DEBEZIUM_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - wallet-db:/var/lib/postgresql/data
+      - ./wallet/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "wallet", "-d", "wallet"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # Kafka API broker with a built-in Confluent-compatible schema registry.
+  redpanda:
+    profiles: [stream]
+    image: redpandadata/redpanda:v26.2.7
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --mode dev-container
+      - --smp 1
+      - --memory 1G
+      - --default-log-level=info
+    ports:
+      - "127.0.0.1:19092:19092" # Kafka API
+      - "127.0.0.1:18081:18081" # schema registry
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    mem_limit: 1536m
+    restart: unless-stopped
+
+  redpanda-console:
+    profiles: [stream]
+    image: redpandadata/console:v3.14.0
+    entrypoint: /bin/sh
+    command: -c 'echo "$$CONSOLE_CONFIG_FILE" > /tmp/config.yml; /app/console'
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+      CONSOLE_CONFIG_FILE: |
+        kafka:
+          brokers: ["redpanda:9092"]
+        schemaRegistry:
+          enabled: true
+          urls: ["http://redpanda:8081"]
+        redpanda:
+          adminApi:
+            enabled: true
+            urls: ["http://redpanda:9644"]
+    ports:
+      - "127.0.0.1:8085:8080"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Kafka Connect running the Debezium Postgres connector.
+  debezium:
+    profiles: [stream]
+    build: ./infra/debezium
+    image: lakehouse-platform/debezium-connect:3.7.1
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: wallet-cdc
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_statuses
+      # One broker: Connect's default replication factor of 3 cannot be met.
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      # Connector configs reference ${env:...}, so secrets never pass through the REST API.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:?set DEBEZIUM_DB_PASSWORD in .env}
+      HEAP_OPTS: -Xms256M -Xmx1G
+    ports:
+      - "127.0.0.1:8083:8083" # Kafka Connect REST
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      wallet-db:
+        condition: service_healthy
+    mem_limit: 1536m
+    restart: unless-stopped
+
+  # Registers connectors from wallet/connectors/*.json, waits until they run, then exits.
+  wallet-cdc-init:
+    profiles: [stream]
+    build: ./wallet
+    image: lakehouse-platform/wallet:local
+    command: ["python", "register_connector.py"]
+    depends_on:
+      - debezium
+    restart: "no"
+
+  wallet-generator:
+    profiles: [stream]
+    build: ./wallet
+    image: lakehouse-platform/wallet:local
+    environment:
+      WALLET_DB_PASSWORD: ${WALLET_DB_PASSWORD:?set WALLET_DB_PASSWORD in .env}
+      TXN_PER_SECOND: ${WALLET_TXN_PER_SECOND:-20}
+    depends_on:
+      wallet-db:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   object-store-data:
   iceberg-catalog:
   airflow-db:
   airflow-logs:
+  wallet-db:
+  redpanda-data:

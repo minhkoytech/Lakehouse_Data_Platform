@@ -6,7 +6,14 @@ import random
 
 import pytest
 
-from wallet.generator import ledger_entries, random_amount, random_phone
+from wallet.generator import (
+    FRAUD_KINDS,
+    UNPAYABLE_AMOUNT,
+    ledger_entries,
+    plan_scenario,
+    random_amount,
+    random_phone,
+)
 
 
 @pytest.mark.parametrize(
@@ -39,6 +46,41 @@ def test_amounts_are_positive_whole_thousands(txn_type: str) -> None:
     rng = random.Random(42)
     amounts = [random_amount(txn_type, rng) for _ in range(1_000)]
     assert all(a > 0 and a % 1_000 == 0 for a in amounts)
+
+
+def plan(kind: str, seed: int = 7):
+    return plan_scenario(kind, random.Random(seed), 1, [2, 3, 4], [10, 11])
+
+
+def test_velocity_scenario_crosses_the_rule_threshold_within_a_minute() -> None:
+    steps = plan("velocity_p2p")
+    transfers = [s for s in steps if s.txn_type == "p2p" and s.from_wallet == 1]
+    assert len(transfers) >= 5
+    assert max(s.offset_s for s in transfers) - min(s.offset_s for s in transfers) < 60
+    # The opening top-up covers every transfer, so they succeed.
+    assert steps[0].txn_type == "topup" and steps[0].amount >= sum(s.amount for s in transfers)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_topup_drain_is_large_and_drains_most_of_it(seed: int) -> None:
+    topup, drain = plan("topup_drain", seed)
+    assert topup.txn_type == "topup" and topup.amount >= 3_000_000
+    assert drain.txn_type == "p2p" and drain.from_wallet == topup.to_wallet
+    assert 0.8 * topup.amount <= drain.amount <= topup.amount
+    assert drain.offset_s <= 180
+
+
+def test_failed_attempts_cannot_be_afforded() -> None:
+    steps = plan("failed_attempts")
+    assert len(steps) >= 3 and all(s.amount == UNPAYABLE_AMOUNT for s in steps)
+    assert steps[-1].offset_s - steps[0].offset_s < 60
+
+
+def test_every_fraud_kind_has_a_plan() -> None:
+    for kind in FRAUD_KINDS:
+        assert plan(kind)
+    with pytest.raises(ValueError):
+        plan("phishing")
 
 
 def test_phone_numbers_look_vietnamese() -> None:

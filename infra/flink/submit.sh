@@ -27,6 +27,7 @@ execution:
   target: remote
 EOF
 
+failed=0
 for sql_file in "${SQL_DIR}"/*.sql; do
     job_name=$(sed -n "s/^SET 'pipeline.name' = '\(.*\)';/\1/p" "${sql_file}")
     if [ -z "${job_name}" ]; then
@@ -40,7 +41,15 @@ for sql_file in "${SQL_DIR}"/*.sql; do
     # The salt for phone-number hashes comes from the environment, never from the repository.
     job_sql=$(mktemp --suffix=.sql)
     sed "s/__PII_SALT__/${PII_SALT:?set PII_SALT}/g" "${sql_file}" > "${job_sql}"
-    FLINK_CONF_DIR="${conf_dir}" /opt/flink/bin/sql-client.sh -f "${job_sql}"
+    # sql-client exits 0 even when a statement fails, so look for its error marker.
+    output=$(FLINK_CONF_DIR="${conf_dir}" /opt/flink/bin/sql-client.sh -f "${job_sql}" 2>&1) || true
     rm -f "${job_sql}"
+    echo "${output}" | tail -n 20
+    if echo "${output}" | grep -q "\[ERROR\]"; then
+        echo "FAILED to submit ${job_name}" >&2
+        failed=1
+        continue
+    fi
     echo "submitted ${job_name}"
 done
+exit "${failed}"

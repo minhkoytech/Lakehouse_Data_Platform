@@ -536,6 +536,188 @@
         }
       ],
       "interval": "1m"
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "Fraud alerts",
+      "description": "Alerts from the Flink MATCH_RECOGNIZE rules in the selected time range.",
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 3,
+        "h": 8
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "pluginVersion": "4.23.5",
+          "rawSql": "SELECT count() AS alerts\nFROM wallet.fraud_alerts FINAL\nWHERE $__timeFilter(first_event_at)"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "bargauge",
+      "title": "Fraud alerts by rule",
+      "gridPos": {
+        "x": 3,
+        "y": 22,
+        "w": 5,
+        "h": 8
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "orange"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "text": {
+          "titleSize": 16,
+          "valueSize": 22
+        },
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "pluginVersion": "4.23.5",
+          "rawSql": "SELECT rule, count() AS alerts\nFROM wallet.fraud_alerts FINAL\nWHERE $__timeFilter(first_event_at)\nGROUP BY rule\nORDER BY alerts DESC"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "Latest fraud alerts",
+      "description": "delay_s: from the transaction that completed the pattern to the alert row.",
+      "gridPos": {
+        "x": 8,
+        "y": 22,
+        "w": 16,
+        "h": 8
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "detected_at"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "time:YYYY-MM-DD HH:mm:ss"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "amount_vnd"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "locale"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "delay_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "pluginVersion": "4.23.5",
+          "rawSql": "SELECT detected_at, rule, wallet_id, txn_count,\n       toFloat64(total_amount) AS amount_vnd,\n       round(dateDiff('millisecond', last_event_at, ingested_at) / 1000, 1) AS delay_s\nFROM wallet.fraud_alerts FINAL\nWHERE $__timeFilter(first_event_at)\nORDER BY detected_at DESC\nLIMIT 20"
+        }
+      ]
     }
   ]
 }

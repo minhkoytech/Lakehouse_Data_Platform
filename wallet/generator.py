@@ -15,6 +15,9 @@ All names and phone numbers are random and fictitious.
 from __future__ import annotations
 
 import collections
+import dataclasses
+import heapq
+import itertools
 import logging
 import os
 import random
@@ -88,6 +91,56 @@ def random_amount(txn_type: str, rng: random.Random) -> int:
     if txn_type == "payment":
         return rng.randint(5, 500) * 1_000  # 5,000 to 500,000
     raise ValueError(f"no random amount for {txn_type}")
+
+
+FRAUD_KINDS = ("velocity_p2p", "topup_drain", "failed_attempts")
+# Far above any balance the normal traffic builds up, so these payments always fail.
+UNPAYABLE_AMOUNT = 50_000_000
+
+
+@dataclasses.dataclass(frozen=True)
+class Step:
+    """One operation of a fraud scenario, `offset_s` seconds after the scenario starts."""
+
+    offset_s: float
+    txn_type: str
+    amount: int
+    from_wallet: int | None = None
+    to_wallet: int | None = None
+    merchant: int | None = None
+
+
+def plan_scenario(
+    kind: str, rng: random.Random, wallet: int, others: list[int], merchants: list[int]
+) -> list[Step]:
+    """The operations of one fraud scenario against `wallet`, spread over a short time.
+
+    velocity_p2p     a top-up, then 6 outgoing P2P transfers about 3 s apart
+    topup_drain      a top-up of 3-5 million VND, drained by one P2P of 85-95% within 45 s
+    failed_attempts  4 payments the wallet cannot afford, 5 s apart (card testing)
+
+    Normal traffic never tops up more than 2 million VND or sends this many transfers from one
+    wallet in a minute, so detections can be scored against these labelled scenarios.
+    """
+    if kind == "velocity_p2p":
+        steps = [Step(0, "topup", 2_000_000, to_wallet=wallet)]
+        for i in range(6):
+            amount = rng.randint(100, 250) * 1_000
+            steps.append(Step(3 * (i + 1), "p2p", amount, wallet, rng.choice(others)))
+        return steps
+    if kind == "topup_drain":
+        topup = rng.randint(30, 50) * 100_000
+        drain = topup * rng.randint(85, 95) // 100 // 1_000 * 1_000
+        return [
+            Step(0, "topup", topup, to_wallet=wallet),
+            Step(rng.uniform(15, 45), "p2p", drain, wallet, rng.choice(others)),
+        ]
+    if kind == "failed_attempts":
+        return [
+            Step(5 * i, "payment", UNPAYABLE_AMOUNT, wallet, merchant=rng.choice(merchants))
+            for i in range(4)
+        ]
+    raise ValueError(f"unknown fraud scenario: {kind}")
 
 
 def random_phone(rng: random.Random) -> str:
@@ -257,6 +310,70 @@ class WalletTraffic:
         )
 
 
+class FraudInjector:
+    """Starts a labelled fraud scenario every so often and runs its steps on schedule,
+    between the normal operations. Ground truth goes to fraud_scenarios, a table outside the
+    CDC publication, so detectors never see the labels."""
+
+    def __init__(self, traffic: WalletTraffic, per_hour: float) -> None:
+        self.traffic = traffic
+        self.interval = 3600 / per_hour if per_hour > 0 else None
+        self.next_start = time.monotonic() + 60
+        self.queue: list[tuple[float, int, uuid.UUID, Step]] = []
+        self.remaining: dict[uuid.UUID, int] = {}
+        self.seq = itertools.count()
+        with traffic.conn.cursor() as cur:
+            # completed_at stays NULL when the generator stops mid-scenario; the evaluation
+            # leaves such scenarios out instead of counting them as missed.
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS fraud_scenarios ("
+                " scenario_id UUID PRIMARY KEY,"
+                " kind VARCHAR(30) NOT NULL,"
+                " wallet_id BIGINT NOT NULL REFERENCES wallets (wallet_id),"
+                " steps SMALLINT NOT NULL,"
+                " injected_at TIMESTAMPTZ NOT NULL DEFAULT now(),"
+                " completed_at TIMESTAMPTZ)"
+            )
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        if self.interval and now >= self.next_start:
+            self.start(self.traffic.rng.choice(FRAUD_KINDS), now)
+            self.next_start = now + self.interval
+        while self.queue and self.queue[0][0] <= now:
+            _, _, scenario_id, step = heapq.heappop(self.queue)
+            outcome = self.traffic.execute(
+                step.txn_type, step.amount, step.from_wallet, step.to_wallet, step.merchant
+            )
+            self.traffic.counts[f"fraud_{outcome}"] += 1
+            self.remaining[scenario_id] -= 1
+            if not self.remaining[scenario_id]:
+                del self.remaining[scenario_id]
+                with self.traffic.conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE fraud_scenarios SET completed_at = now() WHERE scenario_id = %s",
+                        (scenario_id,),
+                    )
+
+    def start(self, kind: str, now: float) -> None:
+        rng, traffic = self.traffic.rng, self.traffic
+        wallet = rng.choice(traffic.wallet_ids)
+        others = [w for w in rng.sample(traffic.wallet_ids, 10) if w != wallet]
+        steps = plan_scenario(kind, rng, wallet, others, traffic.merchant_ids)
+        scenario_id = uuid.uuid4()
+        with traffic.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO fraud_scenarios (scenario_id, kind, wallet_id, steps) "
+                "VALUES (%s, %s, %s, %s)",
+                (scenario_id, kind, wallet, len(steps)),
+            )
+        self.remaining[scenario_id] = len(steps)
+        for step in steps:
+            heapq.heappush(self.queue, (now + step.offset_s, next(self.seq), scenario_id, step))
+        traffic.counts[f"scenario_{kind}"] += 1
+        log.info("injected %s on wallet %s (%s steps)", kind, wallet, len(steps))
+
+
 def connect(dsn: str, attempts: int = 60):
     import psycopg
 
@@ -293,10 +410,13 @@ def main() -> None:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
+    fraud = FraudInjector(traffic, float(os.environ.get("FRAUD_SCENARIOS_PER_HOUR", "12")))
+
     log.info("generating about %s operations per second", rate)
     interval, next_at, last_report = 1 / rate, time.monotonic(), time.monotonic()
     while running:
         traffic.counts[traffic.step()] += 1
+        fraud.tick()
         next_at += interval
         time.sleep(max(0.0, next_at - time.monotonic()))
         if time.monotonic() - last_report >= 30:

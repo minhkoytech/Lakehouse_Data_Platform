@@ -42,6 +42,11 @@ x-airflow-common: &airflow-common
     TRINO_HOST: trino
     TRINO_PORT: "8080"
     PYTHONPATH: /opt/platform
+    # wallet_reconciliation reads the e-wallet source database and ClickHouse.
+    WALLET_DB_HOST: wallet-db
+    WALLET_DB_PASSWORD: ${WALLET_DB_PASSWORD:-}
+    CLICKHOUSE_URL: http://clickhouse:8123
+    CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
     # dbt: project is mounted read-only, so build artefacts and logs go to /tmp.
     DBT_PROFILES_DIR: /opt/platform/dbt
     DBT_TARGET_PATH: /tmp/dbt/target
@@ -393,10 +398,27 @@ services:
     environment:
       WALLET_DB_PASSWORD: ${WALLET_DB_PASSWORD:?set WALLET_DB_PASSWORD in .env}
       TXN_PER_SECOND: ${WALLET_TXN_PER_SECOND:-20}
+      # Labelled fraud scenarios (ground truth in table fraud_scenarios); 0 turns them off.
+      FRAUD_SCENARIOS_PER_HOUR: ${WALLET_FRAUD_SCENARIOS_PER_HOUR:-30}
     depends_on:
       wallet-db:
         condition: service_healthy
     restart: unless-stopped
+
+  # One-shot: scores the fraud alerts in ClickHouse against the injected scenarios.
+  #   docker compose --profile stream run --rm wallet-fraud-eval
+  wallet-fraud-eval:
+    profiles: [stream]
+    image: lakehouse-platform/wallet:local
+    pull_policy: never # built by wallet-generator
+    command: ["python", "evaluate_fraud.py"]
+    environment:
+      WALLET_DB_PASSWORD: ${WALLET_DB_PASSWORD:?set WALLET_DB_PASSWORD in .env}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+    depends_on:
+      - wallet-db
+      - clickhouse
+    restart: "no"
 
   # Flink session cluster running the CDC -> Iceberg job (infra/flink/sql/).
   flink-jobmanager:

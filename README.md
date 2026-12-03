@@ -7,7 +7,8 @@ storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Co
 > dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
 > of 2024 data ([benchmarks](benchmarks/README.md)). **In progress: e-wallet CDC streaming**
 > (Postgres to Debezium to Kafka to Flink, into Iceberg and into ClickHouse with a live Grafana
-> dashboard; fraud rules and reconciliation are next).
+> dashboard, real-time fraud rules and a daily reconciliation; failure drills and a load test
+> are next).
 
 ## Architecture
 
@@ -40,7 +41,7 @@ flowchart LR
 | `redpanda-console` | Topics, messages (Avro decoded) and schemas in the browser | http://localhost:8085 |
 | `debezium` | Kafka Connect with the Debezium Postgres connector | REST http://localhost:8083 |
 | `wallet-generator` | Synthetic wallet traffic, 20 operations per second by default | |
-| `flink-*` | Flink 1.20 session cluster: CDC to Iceberg job, analytics feed job | UI http://localhost:8082 |
+| `flink-*` | Flink 1.20 session cluster: CDC to Iceberg, analytics feed and fraud rules jobs | UI http://localhost:8082 |
 | `clickhouse` | Real-time analytics store, reads the feed topic with its Kafka engine | HTTP http://localhost:8123, native `localhost:9004` |
 | `grafana` | Real-time payments dashboard (anonymous read-only; admin login in `.env`) | http://localhost:3000 |
 
@@ -206,12 +207,15 @@ pipeline in 20 minutes. Highlights from [benchmarks/README.md](benchmarks/README
 ## Project 2: e-wallet CDC (in progress)
 
 A simulated e-wallet writes to Postgres. Debezium captures every row change from the
-write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry. Two Flink
-jobs consume them:
+write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry. Three
+Flink jobs consume them:
 
 - one mirrors the topics into Iceberg tables `lake.wallet.*`, which Trino queries next to the
   GitHub lakehouse;
-- the other feeds completed transactions to ClickHouse, behind a live Grafana dashboard.
+- one feeds completed transactions to ClickHouse, behind a live Grafana dashboard;
+- one runs fraud rules on that feed and raises alerts within seconds.
+
+An Airflow DAG reconciles Postgres against Iceberg and ClickHouse every day.
 
 ![Real-time payments dashboard](docs/images/wallet-realtime-dashboard.png)
 
@@ -226,7 +230,10 @@ flowchart LR
     FL -- "upsert by primary key,<br/>commit per checkpoint" --> IC[("Iceberg<br/>lake.wallet.*")]
     FL -- "completed transactions<br/>(upsert-kafka, JSON)" --> FEED["Redpanda<br/>wallet.analytics.transactions"]
     FEED -- "Kafka engine +<br/>materialized view" --> CH[("ClickHouse<br/>ReplacingMergeTree")]
+    FEED --> FR["Flink fraud rules<br/>MATCH_RECOGNIZE"]
+    FR -- "wallet.fraud.alerts" --> CH
     CH --> GF["Grafana<br/>dashboard"]
+    AF["Airflow<br/>wallet_reconciliation"] -. "daily: Postgres =<br/>Iceberg = ClickHouse?" .-> IC
 ```
 
 **The source system behaves like a wallet backend** (`wallet/`):
@@ -296,6 +303,55 @@ flowchart LR
   ClickHouse user (`grafana`, `readonly = 2`). Anonymous users get Viewer access, because the
   port is bound to `127.0.0.1`; editing needs the admin login from `.env`.
 
+**Fraud rules: complex event processing in Flink** (`infra/flink/sql/wallet_fraud_alerts.sql`):
+
+| Rule | Pattern, per wallet, on event time | Typical fraud |
+|---|---|---|
+| `velocity_p2p` | 5 outgoing P2P transfers within 1 minute | account takeover, emptying a wallet fast |
+| `topup_drain` | a top-up of at least 3,000,000 VND, then an outgoing P2P of at least 80% of it within 3 minutes | mule account: money in, money straight out |
+| `failed_attempts` | 3 failed debits of at least 10,000,000 VND within 1 minute | probing how much a taken-over wallet will let out |
+
+- **`MATCH_RECOGNIZE` on the analytics feed**, not on the CDC changelog: the feed is
+  append-only (one row per completed transaction) and carries event time, which pattern
+  matching needs. The watermark allows 5 s of reordering, and an idle-partition timeout keeps
+  a quiet partition from holding every alert back.
+- **Each transaction is seen from both wallets** (money out of the sender, into the receiver),
+  so `topup_drain` can match an incoming top-up followed by an outgoing transfer.
+- **Alerts are idempotent.** `alert_id` is a SHA-256 of rule, wallet and first transaction. A
+  replay after a restart produces the same id, and ClickHouse (`wallet.fraud_alerts`, a
+  `ReplacingMergeTree`) keeps one row. Grafana shows alerts per rule and the latest alerts with
+  their detection delay.
+- **Labelled ground truth.** The generator injects fraud scenarios between normal operations
+  (`WALLET_FRAUD_SCENARIOS_PER_HOUR` in `.env`, 30 by default) and records each one in
+  `fraud_scenarios`, a table outside the CDC publication, so the rules never see the labels.
+  `wallet/evaluate_fraud.py` scores the alerts against it: recall, precision and delay per
+  rule; `--since` limits it to scenarios after a rule change. A scenario cut short by a
+  generator stop (no `completed_at`), or younger than 4 minutes, is left out with its alerts
+  rather than counted as a miss or a false alarm.
+- **Measured, then tuned.** The first `failed_attempts` counted failed debits of any amount.
+  Over 133,000 normal transactions it raised 10 alerts on 9 wallets, none of them fraud: users
+  of a near-empty wallet retrying a payment, which real users do too. The 10-million floor keeps
+  the rule on attempts no ordinary payment comes near.
+- **Alerts arrive about 7 s after the last transaction of the pattern**, and most of that is
+  the 5-second watermark: `MATCH_RECOGNIZE` emits a match only once the watermark passes its
+  last event. A shorter watermark would cut the delay but drop more late events.
+- **What 100% precision means here:** the synthetic normal traffic never comes near the velocity
+  or top-up thresholds. It shows the rules stay quiet on ordinary traffic and catch every
+  injected pattern, not how they would score on real fraud.
+
+**Daily reconciliation** (`jobs/reconciliation.py`, DAG `wallet_reconciliation`):
+
+- Postgres is the source of truth. For one UTC day the job compares count and amount per
+  transaction type and status: Postgres against Iceberg (all statuses) and against ClickHouse
+  (`succeeded` and `failed`, the only states the feed carries).
+- It checks the double-entry ledger in Postgres and in Iceberg: every transaction's lines sum
+  to zero, and every succeeded transaction has lines.
+- Every check is a row of `lake.wallet_ops.daily_reconciliation` (expected, actual, matched),
+  rewritten for the day on each run, so a re-run is idempotent and the history is queryable.
+- Any mismatch fails the task. Three retries, 10 minutes apart, give a lagging pipeline time to
+  catch up before the run is marked failed. Trigger with `{"day": "YYYY-MM-DD"}` to check
+  another day, or today so far.
+
 **Runbook: re-bootstrap CDC** (`wallet/runbooks/rebootstrap_cdc.sh`). It stops traffic and the
 job, stops the connector, drops its offsets and replication slot, deletes the topics, the Flink
 consumer group and `lake.wallet.*`, sets `REPLICA IDENTITY FULL`, then resumes. The result is a
@@ -315,7 +371,10 @@ on update events without a "before" image.
 | `kill -9` of the Flink TaskManager under traffic | Job restored from checkpoint 14; afterwards 9 of 9 checks still equal (93,745 transactions, 177,612 ledger lines, 0 duplicate keys) |
 | ClickHouse against Postgres, traffic paused | 4 of 4 equal: 122,080 completed transactions (116,847 succeeded, 5,233 failed), succeeded amount 60,039,166,000 VND; 0 parse errors |
 | End-to-end latency, Postgres commit to ClickHouse row, about 19 transactions/s | p50 1.12 s, p95 1.93 s, p99 2.21 s, max 2.67 s (3,467 transactions) |
-| Grafana | Data source healthy; all 10 dashboard queries run without errors |
+| Grafana | Data source healthy; all 13 dashboard queries run without errors |
+| Fraud rules against 21 injected scenarios (60 per hour, 20 minutes, after the `failed_attempts` change) | Recall 100% and precision 100% for every rule (9 `velocity_p2p`, 9 `topup_drain`, 3 `failed_attempts`); detection delay p50 6.6 to 7.1 s, max 7.8 s, from the Postgres commit to the alert row in ClickHouse |
+| Reconciliation DAG, traffic paused | 16 of 16 checks equal for 2026-12-03 so far (141,959 transactions); ledger invariants hold in Postgres and Iceberg |
+| Reconciliation drill: Iceberg job cancelled for 60 s under traffic | The run failed with 6 of 16 checks different, all of them Iceberg, together exactly the 1,202 transactions written meanwhile; ClickHouse still equal. After resubmitting, the job resumed from its committed offsets, and the next run had 16 of 16 equal (143,161 transactions) |
 
 Run it (the stream services need about 7 GB of RAM; stop the batch services if memory is tight):
 
@@ -326,9 +385,13 @@ docker compose --profile stream up -d wallet-db redpanda redpanda-console debezi
   wallet-cdc-init wallet-generator flink-jobmanager flink-taskmanager flink-sql-submit \
   clickhouse grafana
 docker compose --profile stream logs -f flink-sql-submit   # "submitted wallet-..." per job
+# after 20 minutes or more of traffic: recall, precision and detection delay per fraud rule
+docker compose --profile stream run --rm wallet-fraud-eval
 ```
 
-Flink's web UI is at http://localhost:8082; the dashboard is at http://localhost:3000.
+Flink's web UI is at http://localhost:8082; the dashboard is at http://localhost:3000. The
+reconciliation DAG needs Airflow as well, so run both profiles (`COMPOSE_PROFILES=batch,stream`)
+on a machine with enough memory.
 
 ## Profiles
 
@@ -367,13 +430,14 @@ Flink's web UI is at http://localhost:8082; the dashboard is at http://localhost
 
 ```text
 airflow/dags/        DAGs
-jobs/                Spark job code (runs through Spark Connect)
+jobs/                Spark job code (runs through Spark Connect), wallet reconciliation
 infra/spark/         Spark image and spark-defaults.conf
 infra/trino/         Trino catalog config
 infra/airflow/       Airflow image, extra Python packages and a dbt virtualenv
 dbt/                 dbt project: silver and gold models, tests
 benchmarks/          query benchmark script, results and write-up
-wallet/              e-wallet schema, traffic generator, Debezium connector config, drills
+wallet/              e-wallet schema, traffic generator with fraud scenarios, fraud evaluation,
+                     Debezium connector config, drills
 infra/debezium/      Kafka Connect image: Debezium plus the Confluent Avro converter
 infra/flink/         Flink image (Kafka, Avro-Confluent, Iceberg jars), job SQL, submit script
 infra/clickhouse/    ClickHouse schema: Kafka engine, materialized views, read-only user
@@ -401,6 +465,6 @@ tests/               DAG integrity tests (run in CI)
 - [x] E-wallet source system and CDC: Postgres, Debezium, Kafka (Redpanda), Avro, schema registry
 - [x] Flink: CDC to Iceberg (upserts and deletes, PII masked, exactly-once commits)
 - [x] Real-time payment volume to ClickHouse and Grafana (p95 about 2 s end to end)
-- [ ] Fraud rules and daily ledger reconciliation
+- [x] Fraud rules and daily ledger reconciliation
 - [ ] Failure drills and load test for the streaming path
 - [ ] Observability, lineage, data contracts, Kubernetes

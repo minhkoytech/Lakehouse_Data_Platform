@@ -4,7 +4,7 @@
 # Profiles (set COMPOSE_PROFILES in .env):
 #   (always)  object-store, storage-init, iceberg-rest, trino
 #   batch     spark, airflow-*            -> Project 1 (weeks 1-5)
-#   stream    wallet-db, redpanda, redpanda-console, debezium, wallet-* -> Project 2 (week 6+)
+#   stream    wallet-db, redpanda, redpanda-console, debezium, wallet-*, flink-* -> Project 2
 #
 # Every port is bound to 127.0.0.1, so nothing is reachable from your network.
 
@@ -397,6 +397,59 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Flink session cluster running the CDC -> Iceberg job (infra/flink/sql/).
+  flink-jobmanager:
+    profiles: [stream]
+    build: ./infra/flink
+    image: lakehouse-platform/flink:1.20.5
+    command: jobmanager
+    environment: &flink-env
+      <<: *s3-credentials
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 1024m
+        taskmanager.memory.process.size: 2048m
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 1
+        state.backend.type: hashmap
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        restart-strategy.type: exponential-delay
+    ports:
+      - "127.0.0.1:8082:8081" # Flink web UI
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    mem_limit: 1280m
+    restart: unless-stopped
+
+  flink-taskmanager:
+    profiles: [stream]
+    image: lakehouse-platform/flink:1.20.5
+    pull_policy: never # built by flink-jobmanager
+    command: taskmanager
+    environment: *flink-env
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    depends_on:
+      - flink-jobmanager
+    mem_limit: 2304m
+    restart: unless-stopped
+
+  # Submits the job once the cluster and the CDC topics are up; skips if it already runs.
+  flink-sql-submit:
+    profiles: [stream]
+    image: lakehouse-platform/flink:1.20.5
+    pull_policy: never # built by flink-jobmanager
+    entrypoint: ["bash", "/opt/flink/submit.sh"]
+    environment:
+      PII_SALT: ${PII_SALT:?set PII_SALT in .env}
+    depends_on:
+      flink-taskmanager:
+        condition: service_started
+      wallet-cdc-init:
+        condition: service_completed_successfully
+    restart: "no"
+
 volumes:
   object-store-data:
   iceberg-catalog:
@@ -404,3 +457,4 @@ volumes:
   airflow-logs:
   wallet-db:
   redpanda-data:
+  flink-checkpoints:

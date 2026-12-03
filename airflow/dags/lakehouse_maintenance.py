@@ -24,6 +24,12 @@ TABLES = [
     "silver.silver_issue_events",
     "silver.silver_releases",
     "gold.gold_repo_daily_activity",
+    # Written by the Flink CDC job in upsert mode: equality deletes pile up fastest here.
+    "wallet.users",
+    "wallet.wallets",
+    "wallet.merchants",
+    "wallet.transactions",
+    "wallet.ledger_entries",
 ]
 
 

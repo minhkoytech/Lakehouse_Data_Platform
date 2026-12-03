@@ -6,7 +6,7 @@ storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Co
 > **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
 > dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
 > of 2024 data ([benchmarks](benchmarks/README.md)). **In progress: e-wallet CDC streaming**
-> (Postgres to Debezium to Kafka with Avro is running; Flink and ClickHouse are next).
+> (Postgres to Debezium to Kafka to Flink to Iceberg runs end to end; ClickHouse is next).
 
 ## Architecture
 
@@ -39,6 +39,7 @@ flowchart LR
 | `redpanda-console` | Topics, messages (Avro decoded) and schemas in the browser | http://localhost:8085 |
 | `debezium` | Kafka Connect with the Debezium Postgres connector | REST http://localhost:8083 |
 | `wallet-generator` | Synthetic wallet traffic, 20 operations per second by default | |
+| `flink-*` | Flink 1.20 session cluster running the CDC to Iceberg job | UI http://localhost:8082 |
 
 Logins are in `.env`: the S3 keys for the RustFS console, and `AIRFLOW_ADMIN_USER` /
 `AIRFLOW_ADMIN_PASSWORD` for Airflow.
@@ -202,7 +203,9 @@ pipeline in 20 minutes. Highlights from [benchmarks/README.md](benchmarks/README
 ## Project 2: e-wallet CDC (in progress)
 
 A simulated e-wallet writes to Postgres. Debezium captures every row change from the
-write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry.
+write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry. A Flink
+job mirrors the topics into Iceberg tables `lake.wallet.*`, which Trino queries next to the
+GitHub lakehouse.
 
 ```mermaid
 flowchart LR
@@ -210,6 +213,9 @@ flowchart LR
     PG -- "pgoutput, slot wallet_cdc" --> DBZ["Debezium<br/>Kafka Connect"]
     DBZ -- "Avro change events" --> RP["Redpanda<br/>wallet.public.* topics"]
     DBZ -- schemas --> SR["Schema registry<br/>(BACKWARD)"]
+    RP --> FL["Flink 1.20<br/>debezium-avro-confluent"]
+    SR --> FL
+    FL -- "upsert by primary key,<br/>commit per checkpoint" --> IC[("Iceberg<br/>lake.wallet.*")]
 ```
 
 **The source system behaves like a wallet backend** (`wallet/`):
@@ -229,8 +235,10 @@ flowchart LR
 
 - `pgoutput` with a publication created by the table owner. The Debezium role only has
   `LOGIN REPLICATION` and `SELECT` (least privilege).
-- `REPLICA IDENTITY FULL` on `wallets` and `transactions`, so an update event carries the full
-  row before and after (for example the balance before and after a payment).
+- `REPLICA IDENTITY FULL` on every captured table, so an update event carries the full row
+  before and after (for example the balance before and after a payment). Flink needs that
+  "before" image: the first job run failed on `users` updates captured without it, which led to
+  the re-bootstrap runbook below.
 - `decimal.handling.mode=precise`, so amounts stay exact decimals in Avro.
 - The connector config references `${env:DEBEZIUM_DB_PASSWORD}`, which Kafka Connect resolves
   in the worker. The password never goes through the REST API.
@@ -238,22 +246,53 @@ flowchart LR
   Redpanda's Confluent-compatible registry. Flink can then read the topics with its
   `debezium-avro-confluent` format.
 
-**Verified so far:**
+**Flink job: CDC into Iceberg** (`infra/flink/sql/wallet_to_iceberg.sql`):
+
+- One Flink SQL job (`EXECUTE STATEMENT SET`) reads the five topics with the
+  `debezium-avro-confluent` format and writes five Iceberg v2 tables with a primary key and
+  `write.upsert.enabled`. An insert or update replaces the row with that key, and a delete
+  removes it.
+- **Exactly-once into Iceberg, idempotent against replays.** Kafka offsets live in Flink's
+  checkpoint, and the Iceberg sink commits on the same checkpoint (every 30 s). Debezium is
+  at-least-once, and the upsert mode absorbs its replayed events.
+- **PII stays out of the lakehouse.** Full names are never copied. Phone numbers arrive masked
+  (`09******12`) plus a salted SHA-256 for joins; the salt comes from `PII_SALT` in `.env`.
+- Debezium sends `TIMESTAMPTZ` as ISO-8601 strings; the job converts them to `TIMESTAMP_LTZ`
+  (Iceberg `timestamptz`) in UTC.
+- `flink-sql-submit` submits the job once the cluster and topics are up, and does nothing if
+  the job already runs. A second copy would write every change twice.
+- Every commit adds a data file and an equality-delete file per table (15 of each after 15
+  checkpoints), so `lake.wallet.*` is in the nightly `lakehouse_maintenance` compaction.
+
+**Runbook: re-bootstrap CDC** (`wallet/runbooks/rebootstrap_cdc.sh`). It stops traffic and the
+job, stops the connector, drops its offsets and replication slot, deletes the topics, the Flink
+consumer group and `lake.wallet.*`, sets `REPLICA IDENTITY FULL`, then resumes. The result is a
+new slot, a consistent snapshot and a fresh job. Used once here, after the first job run failed
+on update events without a "before" image.
+
+**Verified:**
 
 | Check | Result |
 |---|---|
-| Row counts | `ledger_entries`: 5,412 rows in Postgres, 5,412 messages in Kafka |
-| Ledger invariants | 0 unbalanced transactions, 0 wallets whose balance differs from the ledger |
+| Kafka against Postgres | `ledger_entries`: 5,412 rows in Postgres, 5,412 messages in Kafka |
+| Ledger invariants | 0 unbalanced transactions, 0 wallets whose balance differs from the ledger, in Postgres and in Iceberg |
+| Iceberg against Postgres, traffic paused for two checkpoints | 9 of 9 checks equal: 87,392 transactions (82,538 succeeded, 4,854 failed), 165,076 ledger lines, total balance 13,530,230,000 VND, total succeeded amount 42,690,176,000 VND, no duplicate keys |
+| Insert, update, delete of a merchant | Iceberg showed the row, then the new name (still 1 row), then 0 rows |
 | Schema evolution under traffic (`wallet/drills/schema_evolution.sql`) | `ADD COLUMN channel`: registry moved to version 2 under BACKWARD compatibility, connector kept running |
-| `kill -9` of Kafka Connect for 60 s under traffic | No loss: 11,846 ledger rows in Postgres = 11,846 distinct keys in Kafka. 100 events were replayed (at-least-once), so consumers must upsert by key. The replication slot held 2.4 MB of WAL meanwhile and caught up |
+| `kill -9` of Kafka Connect for 60 s under traffic | No loss: 11,846 ledger rows in Postgres = 11,846 distinct keys in Kafka. 100 events were replayed (at-least-once). The replication slot held 2.4 MB of WAL meanwhile and caught up |
+| `kill -9` of the Flink TaskManager under traffic | Job restored from checkpoint 14; afterwards 9 of 9 checks still equal (93,745 transactions, 177,612 ledger lines, 0 duplicate keys) |
 
-Run it (the CDC services need about 3 GB of RAM; stop the batch services if memory is tight):
+Run it (the stream services need about 6 GB of RAM; stop the batch services if memory is tight):
 
 ```bash
 docker compose stop spark airflow-apiserver airflow-scheduler airflow-dag-processor
-docker compose --profile stream up -d --build wallet-db redpanda redpanda-console debezium wallet-cdc-init wallet-generator
-docker compose --profile stream logs -f wallet-cdc-init   # "connector wallet-cdc is RUNNING"
+docker compose --profile stream build
+docker compose --profile stream up -d wallet-db redpanda redpanda-console debezium \
+  wallet-cdc-init wallet-generator flink-jobmanager flink-taskmanager flink-sql-submit
+docker compose --profile stream logs -f flink-sql-submit   # "submitted wallet-cdc-to-iceberg"
 ```
+
+Flink's web UI is at http://localhost:8082.
 
 ## Profiles
 
@@ -261,8 +300,8 @@ docker compose --profile stream logs -f wallet-cdc-init   # "connector wallet-cd
 
 - Empty: only the core services (storage, catalog and Trino).
 - `batch`: core plus Spark and Airflow. This is the default.
-- `stream`: the e-wallet CDC services (Postgres, Redpanda, Console, Debezium, generator). Flink
-  and ClickHouse will join it. Use `COMPOSE_PROFILES=batch,stream` to run everything.
+- `stream`: the e-wallet CDC services (Postgres, Redpanda, Console, Debezium, generator, Flink).
+  ClickHouse will join it. Use `COMPOSE_PROFILES=batch,stream` to run everything.
 
 ## Design decisions
 
@@ -300,6 +339,7 @@ dbt/                 dbt project: silver and gold models, tests
 benchmarks/          query benchmark script, results and write-up
 wallet/              e-wallet schema, traffic generator, Debezium connector config, drills
 infra/debezium/      Kafka Connect image: Debezium plus the Confluent Avro converter
+infra/flink/         Flink image (Kafka, Avro-Confluent, Iceberg jars), CDC job SQL, submit script
 tests/               DAG integrity tests (run in CI)
 .github/workflows/   CI: ruff, compose validation, DAG tests
 ```
@@ -320,7 +360,8 @@ tests/               DAG integrity tests (run in CI)
 - [x] Silver and gold layers with dbt, SCD Type 2 and data tests
 - [x] Backfill, compaction and benchmarks
 - [x] E-wallet source system and CDC: Postgres, Debezium, Kafka (Redpanda), Avro, schema registry
-- [ ] Flink: CDC to Iceberg (upserts and deletes), real-time payment volume to ClickHouse and Grafana
+- [x] Flink: CDC to Iceberg (upserts and deletes, PII masked, exactly-once commits)
+- [ ] Real-time payment volume to ClickHouse and Grafana
 - [ ] Fraud rules and daily ledger reconciliation
 - [ ] Failure drills and load test for the streaming path
 - [ ] Observability, lineage, data contracts, Kubernetes

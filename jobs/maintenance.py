@@ -40,6 +40,15 @@ def maintain_table(table: str) -> dict:
         catalog="lake",
     )
     cur = conn.cursor()
+    schema, name = table.split(".")
+    cur.execute(
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+        [schema, name],
+    )
+    if cur.fetchone()[0] == 0:
+        # e.g. lake.wallet.* exists only once the streaming profile has run.
+        log.info("%s does not exist; skipped", table)
+        return {"table": table, "skipped": True}
     before = file_counts(cur, table)
     for sql in statements(table):
         log.info("%s", sql)

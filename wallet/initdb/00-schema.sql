@@ -59,9 +59,14 @@ CREATE INDEX ledger_entries_txn_idx ON ledger_entries (txn_id);
 CREATE INDEX ledger_entries_wallet_idx ON ledger_entries (wallet_id);
 CREATE INDEX transactions_created_idx ON transactions (created_at);
 
--- CDC: updates carry the full previous row (balance before and after), not only the key.
+-- CDC: updates and deletes carry the full previous row (e.g. balance before and after), not
+-- only the key. Flink's Debezium format needs this "before" image to turn an update into a
+-- retraction plus a new row; it fails on update events without it.
+ALTER TABLE users REPLICA IDENTITY FULL;
 ALTER TABLE wallets REPLICA IDENTITY FULL;
+ALTER TABLE merchants REPLICA IDENTITY FULL;
 ALTER TABLE transactions REPLICA IDENTITY FULL;
+ALTER TABLE ledger_entries REPLICA IDENTITY FULL;
 
 -- Created here by the table owner, so the Debezium user needs no CREATE privilege
 -- (publication.autocreate.mode=disabled in the connector).

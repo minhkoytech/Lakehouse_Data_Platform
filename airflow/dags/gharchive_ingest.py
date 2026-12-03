@@ -21,7 +21,9 @@ BRONZE_EVENTS = Asset(name="bronze_gh_events")
     # False). This timetable gives each run the hour before it: the run after 16:00 covers
     # [15:00, 16:00), so data_interval_start is the hour to ingest.
     schedule=CronDataIntervalTimetable("@hourly", timezone="UTC"),
-    start_date=datetime(2026, 11, 29, tzinfo=UTC),
+    # Early start so historical hours can be backfilled; catchup=False keeps the schedule
+    # from queueing them on its own.
+    start_date=datetime(2024, 1, 1, tzinfo=UTC),
     catchup=False,
     max_active_runs=2,
     # GH Archive publishes hour H around H+1:05 UTC, so an early attempt may 404 and retry.

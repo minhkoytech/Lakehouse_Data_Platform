@@ -3,3 +3,5 @@
 pyspark-client==4.0.1
 ruff==0.17.6
 pytest>=8
+# benchmarks/run_benchmarks.py (same version as the Airflow 3.3.2 constraints)
+trino==0.339.0

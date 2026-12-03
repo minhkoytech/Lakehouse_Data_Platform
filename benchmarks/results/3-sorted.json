@@ -1,0 +1,58 @@
+{
+  "label": "3-sorted",
+  "day": "2024-11-29",
+  "repo_id": 818567109,
+  "queries": {
+    "gold_top_repos_day": {
+      "median_s": 0.069,
+      "input_mb": 4.5,
+      "rows_read": 879153,
+      "peak_memory_mb": 5.2,
+      "splits": 35
+    },
+    "silver_top_repos_day": {
+      "median_s": 0.136,
+      "input_mb": 3.4,
+      "rows_read": 5187969,
+      "peak_memory_mb": 2.0,
+      "splits": 67
+    },
+    "silver_repo_lookup": {
+      "median_s": 0.119,
+      "input_mb": 7.5,
+      "rows_read": 5459294,
+      "peak_memory_mb": 5.2,
+      "splits": 37
+    },
+    "silver_day_by_type": {
+      "median_s": 0.096,
+      "input_mb": 1.0,
+      "rows_read": 5187969,
+      "peak_memory_mb": 0.0,
+      "splits": 33
+    },
+    "silver_all_by_type": {
+      "median_s": 0.089,
+      "input_mb": 2.6,
+      "rows_read": 5459294,
+      "peak_memory_mb": 2.4,
+      "splits": 37
+    }
+  },
+  "layout": {
+    "silver.silver_events": {
+      "data_files": 5,
+      "data_mb": 86.9,
+      "avg_file_mb": 17.37,
+      "delete_files": 0,
+      "snapshots": 19
+    },
+    "gold.gold_repo_daily_activity": {
+      "data_files": 5,
+      "data_mb": 7.0,
+      "avg_file_mb": 1.4,
+      "delete_files": 0,
+      "snapshots": 17
+    }
+  }
+}

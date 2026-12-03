@@ -150,9 +150,10 @@ services:
     ports:
       - "127.0.0.1:8090:8080"
     volumes:
+      - ./infra/trino/config.properties:/etc/trino/config.properties:ro
       - ./infra/trino/catalog/lake.properties:/etc/trino/catalog/lake.properties:ro
-    # The JVM takes 80% of this limit as heap.
-    mem_limit: 4g
+    # The JVM takes 80% of this limit as heap (see infra/trino/config.properties).
+    mem_limit: 6g
     restart: unless-stopped
 
   # ---------------------------------------------------------------- batch: compute

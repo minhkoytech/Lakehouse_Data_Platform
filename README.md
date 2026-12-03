@@ -4,7 +4,8 @@ A local, production-shaped data platform for batch and streaming pipelines: S3-c
 storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Compose.
 
 > **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
-> dbt silver and gold). Next: scale tests on 2024 data, then an e-wallet CDC streaming pipeline.
+> dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
+> of 2024 data ([benchmarks](benchmarks/README.md)). Next: an e-wallet CDC streaming pipeline.
 
 ## Architecture
 
@@ -175,6 +176,23 @@ pip install "dbt-core==1.12.7" "dbt-trino==1.12.0"
 cd dbt && dbt build --profiles-dir .
 ```
 
+## Table maintenance and scale test
+
+Hourly loads and dbt MERGEs leave small files, delete files and snapshots behind. The
+`lakehouse_maintenance` DAG runs every night at 03:00 UTC and, for each bronze, silver and gold
+table, runs Iceberg `optimize` (compaction), `expire_snapshots` and `remove_orphan_files`
+(7-day retention). The logic lives in `jobs/maintenance.py`.
+
+One day of 2024 data (2024-11-29, 5,187,969 events, 2.96 GB of gzip) went through the whole
+pipeline in 20 minutes. Highlights from [benchmarks/README.md](benchmarks/README.md):
+
+| | Before | After |
+|---|---|---|
+| `silver_events` on disk, after backfill, then compaction, then sorting by `repo_id` | 714 MB, 24 files, 18 delete files | 87 MB, 5 files, no delete files |
+| Events per type, whole table | 0.382 s | 0.089 s |
+| Events of one repository | 0.487 s, 40.7 MB read | 0.119 s, 7.5 MB read |
+| Top repositories of the day | 0.395 s from silver | 0.069 s from gold |
+
 ## Profiles
 
 `COMPOSE_PROFILES` in `.env` decides which optional services start:
@@ -190,6 +208,9 @@ cd dbt && dbt build --profiles-dir .
   production, Apache Polaris, Lakekeeper, AWS Glue or Unity Catalog would take its place.
   SQLite allows one writer at a time, so the catalog uses a single JDBC connection with a busy
   timeout. Without them, parallel hourly runs failed with `SQLITE_BUSY`.
+- **Trino memory is set explicitly.** By default a query may use 30% of the heap. That was
+  about 990 MB at 4 GB, too little for dbt on a day of 2024 data. Trino now has 6 GB and
+  2 GB per query (`infra/trino/config.properties`).
 - **RustFS instead of MinIO.** MinIO's community edition went source-only, and its repository
   was archived in April 2026. Every component uses the plain S3 API, so switching the storage
   only means changing an endpoint and credentials.
@@ -199,8 +220,8 @@ cd dbt && dbt build --profiles-dir .
 - **HadoopFileIO through S3A in Spark.** Spark already needs S3A to read raw files. Iceberg
   reuses it, so only one AWS SDK sits on the classpath: the version Hadoop 3.4.1 was built
   against. On AWS, `S3FileIO` would be the better choice.
-- **Fits a 32 GB laptop.** Profiles keep idle services off, and memory limits cap Trino at 4 GB
-  and Spark at 6 GB.
+- **Fits a 32 GB laptop.** Profiles keep idle services off, and memory limits cap Trino and
+  Spark at 6 GB each.
 - **Security basics.** All ports are bound to `127.0.0.1`, and secrets live in a git-ignored
   `.env`.
 
@@ -213,6 +234,7 @@ infra/spark/         Spark image and spark-defaults.conf
 infra/trino/         Trino catalog config
 infra/airflow/       Airflow image, extra Python packages and a dbt virtualenv
 dbt/                 dbt project: silver and gold models, tests
+benchmarks/          query benchmark script, results and write-up
 tests/               DAG integrity tests (run in CI)
 .github/workflows/   CI: ruff, compose validation, DAG tests
 ```
@@ -231,6 +253,6 @@ tests/               DAG integrity tests (run in CI)
 - [x] Base environment running locally, smoke test green
 - [x] Ingest GitHub Archive hourly files into `raw`, then the bronze layer
 - [x] Silver and gold layers with dbt, SCD Type 2 and data tests
-- [ ] Backfill, compaction and benchmarks
+- [x] Backfill, compaction and benchmarks
 - [ ] E-wallet CDC streaming: Debezium, Kafka, Flink, ClickHouse
 - [ ] Observability, lineage, data contracts, Kubernetes

@@ -90,24 +90,31 @@ def read_raw(spark: SparkSession, hour: datetime) -> DataFrame:
 def load_bronze(spark: SparkSession, hour: datetime) -> dict:
     """Replace the bronze partition for `hour` with the contents of its raw file.
 
-    Returns {"rows": <rows written>, "corrupt": <lines that were not valid JSON>}.
+    Returns {"rows": <rows written>, "corrupt": <lines that were not valid JSON>,
+             "duplicates": <repeated copies of an event inside the file, dropped>}.
     """
     ensure_table(spark)
     raw = read_raw(spark, hour)
 
-    # One pass for both counts. Spark refuses a query whose only referenced column is
-    # _corrupt_record, so count("id") rides along.
+    # One pass for all counts. Spark refuses a query whose only referenced column is
+    # _corrupt_record, so the id counts ride along.
     stats = raw.agg(
         F.count("*").alias("lines"),
         F.count("id").alias("with_id"),
+        F.count_distinct("id").alias("distinct_ids"),
         F.count("_corrupt_record").alias("corrupt"),
     ).first()
-    rows = stats["lines"] - stats["corrupt"]
+    # GH Archive files occasionally hold the same event twice (identical copies, e.g.
+    # 2026-11-30 07:00). They are dropped here and counted, so check_bronze_hour can still
+    # reconcile every line of the file.
+    duplicates = stats["with_id"] - stats["distinct_ids"]
+    rows = stats["lines"] - stats["corrupt"] - duplicates
     if rows == 0:
         # overwritePartitions() with no rows replaces nothing, so stale rows would survive.
         raise RuntimeError(f"no valid events in {raw_key(hour)}; refusing to write an empty hour")
 
-    bronze = raw.where(F.col("_corrupt_record").isNull()).select(
+    valid = raw.where(F.col("_corrupt_record").isNull()).dropDuplicates(["id"])
+    bronze = valid.select(
         F.col("id").alias("event_id"),
         F.col("type").alias("event_type"),
         F.col("actor.id").alias("actor_id"),
@@ -125,4 +132,4 @@ def load_bronze(spark: SparkSession, hour: datetime) -> dict:
     # Dynamic overwrite: only the partition of `hour` is replaced, so re-running an hour
     # never duplicates rows.
     bronze.writeTo(BRONZE_TABLE).overwritePartitions()
-    return {"rows": rows, "corrupt": stats["corrupt"]}
+    return {"rows": rows, "corrupt": stats["corrupt"], "duplicates": duplicates}

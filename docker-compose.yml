@@ -41,9 +41,15 @@ x-airflow-common: &airflow-common
     TRINO_HOST: trino
     TRINO_PORT: "8080"
     PYTHONPATH: /opt/platform
+    # dbt: project is mounted read-only, so build artefacts and logs go to /tmp.
+    DBT_PROFILES_DIR: /opt/platform/dbt
+    DBT_TARGET_PATH: /tmp/dbt/target
+    DBT_LOG_PATH: /tmp/dbt/logs
+    DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
   volumes:
     - ./airflow/dags:/opt/airflow/dags
     - ./jobs:/opt/platform/jobs:ro
+    - ./dbt:/opt/platform/dbt:ro
     - airflow-logs:/opt/airflow/logs
   user: "${AIRFLOW_UID:-50000}:0"
   restart: unless-stopped

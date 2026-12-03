@@ -1,0 +1,21 @@
+name: gharchive
+version: "1.0.0"
+profile: lakehouse
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+
+vars:
+  # Incremental models re-read rows loaded this many minutes before their watermark,
+  # so a bronze hour committed while dbt was running is never skipped.
+  watermark_overlap_minutes: 10
+
+models:
+  gharchive:
+    # Iceberg supports CREATE OR REPLACE, so full rebuilds swap the table atomically.
+    +on_table_exists: replace
+    silver:
+      +schema: silver
+    gold:
+      +schema: gold

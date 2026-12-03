@@ -30,6 +30,20 @@ jobs:
           cp .env.example .env
           docker compose config --quiet
 
+  dbt-parse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      # Same versions as infra/airflow/Dockerfile.
+      - run: pip install "dbt-core==1.12.7" "dbt-trino==1.12.0"
+      - name: Parse the dbt project (compiles Jinja and refs, no database needed)
+        run: dbt parse --project-dir dbt --profiles-dir dbt
+        env:
+          DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+
   dag-tests:
     runs-on: ubuntu-latest
     steps:

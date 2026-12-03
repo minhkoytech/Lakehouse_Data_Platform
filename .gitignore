@@ -9,6 +9,12 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
+# dbt
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+.user.yml
+
 # Local data and logs
 data/
 logs/

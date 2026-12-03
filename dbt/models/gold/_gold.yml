@@ -1,0 +1,39 @@
+models:
+  - name: dim_repo
+    description: >
+      Repository names as SCD Type 2: one row per name a repository had, with valid_from /
+      valid_to. Built from event history, so it stays correct after backfills.
+    columns:
+      - name: repo_sk
+        description: Surrogate key of one repository version.
+        data_tests: [unique, not_null]
+      - name: repo_id
+        data_tests: [not_null]
+      - name: valid_from
+        data_tests: [not_null]
+
+  - name: gold_repo_daily_activity
+    description: One row per repository and day with stars, forks, pushes, PRs, issues, releases.
+    data_tests:
+      - unique:
+          arguments:
+            column_name: "cast(repo_id as varchar) || '|' || cast(event_date as varchar)"
+    columns:
+      - name: repo_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_repo')
+                field: repo_id
+      - name: event_date
+        data_tests: [not_null]
+
+  - name: gold_trending_repos_daily
+    description: Top 10 repositories per day by new stars, under their current name.
+    columns:
+      - name: repo_name
+        data_tests: [not_null]
+
+  - name: gold_event_type_daily
+    description: Events, actors and repositories per day and event type.

@@ -1,0 +1,58 @@
+models:
+  - name: silver_events
+    description: >
+      Every GH Archive event once, typed and deduplicated on event_id, without the payload
+      (the per-type silver models parse it from bronze). Incremental on load time
+      (ingested_at), so re-ingested or backfilled hours are merged in.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: event_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [PushEvent, PullRequestEvent, PullRequestReviewEvent,
+                         PullRequestReviewCommentEvent, IssuesEvent, IssueCommentEvent,
+                         WatchEvent, ForkEvent, CreateEvent, DeleteEvent, ReleaseEvent,
+                         MemberEvent, PublicEvent, GollumEvent, CommitCommentEvent,
+                         DiscussionEvent]
+              # GitHub adds event types now and then; warn instead of failing the pipeline.
+              config:
+                severity: warn
+      - name: repo_id
+        description: >
+          Null for a few ForkEvents whose source repository is hidden (the fork is private).
+          They stay in silver; repository-level models leave them out.
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+      - name: created_at
+        data_tests: [not_null]
+
+  - name: silver_pull_request_events
+    description: PullRequestEvent rows with the pull request fields pulled out of the payload.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: pull_request_id
+        data_tests: [not_null]
+      - name: is_merged
+        data_tests: [not_null]
+
+  - name: silver_issue_events
+    description: IssuesEvent rows with the issue fields pulled out of the payload.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: issue_id
+        data_tests: [not_null]
+
+  - name: silver_releases
+    description: ReleaseEvent rows with the release fields pulled out of the payload.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]
+      - name: release_id
+        data_tests: [not_null]

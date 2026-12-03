@@ -3,8 +3,8 @@
 A local, production-shaped data platform for batch and streaming pipelines: S3-compatible
 storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Compose.
 
-> **Status: week 1, base environment.** The pipelines are built on top of this platform
-> in later weeks: a GitHub Archive batch lakehouse, then an e-wallet CDC streaming pipeline.
+> **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
+> dbt silver and gold). Next: scale tests on 2024 data, then an e-wallet CDC streaming pipeline.
 
 ## Architecture
 
@@ -17,7 +17,7 @@ flowchart LR
     OS[("RustFS<br/>S3-compatible storage")]
 
     AF -- "pyspark-client (gRPC)" --> SC
-    AF -- SQL --> TR
+    AF -- "SQL checks, dbt models" --> TR
     SC -- table metadata --> IR
     TR -- table metadata --> IR
     SC -- "data files (S3A)" --> OS
@@ -94,8 +94,10 @@ JSON file per hour. The `gharchive_ingest` DAG runs hourly, in three tasks:
    `payload` stays raw JSON text, because its shape differs per event type and has changed over
    the years. The table is partitioned by `hours(ingest_hour)`, and each run replaces only its
    own partition (`overwritePartitions()`), so re-running an hour never duplicates rows.
-3. **check**: Trino compares bronze with the download. Row counts must match, and event ids
-   must be unique and non-null.
+3. **check**: Trino compares bronze with the download. Every raw line must be accounted for
+   (written, corrupt JSON, or a dropped repeated copy of an event inside the same file; GH
+   Archive occasionally writes one event twice), and event ids must be unique and non-null.
+   A passed check updates the `bronze_gh_events` asset.
 
 The schedule uses `CronDataIntervalTimetable`, because Airflow 3 cron schedules have no data
 interval by default. Files appear about 65 minutes after the hour starts, so early attempts
@@ -121,6 +123,56 @@ Re-run any window (one backfill per DAG at a time):
 ```bash
 docker compose exec airflow-scheduler airflow backfill create --dag-id gharchive_ingest \
   --from-date 2026-11-29T00:00:00 --to-date 2026-11-29T23:00:00 --reprocess-behavior completed
+```
+
+## Transformations: silver and gold with dbt
+
+The dbt project in `dbt/` runs on Trino. The `gharchive_transform` DAG is scheduled on the
+`bronze_gh_events` Airflow asset, so every checked bronze hour queues a `dbt source freshness`
+plus `dbt build` (models and tests in dependency order).
+
+| Layer | Model | What it holds |
+|---|---|---|
+| silver | `silver_events` | Every event once, typed, without the payload |
+| silver | `silver_pull_request_events`, `silver_issue_events`, `silver_releases` | Fields parsed from the payload, one model per event type |
+| gold | `dim_repo` | Repository names as SCD Type 2 (`valid_from`, `valid_to`, `is_current`) |
+| gold | `gold_repo_daily_activity` | Per repository and day: stars, forks, pushes, PRs opened/merged, issues, releases |
+| gold | `gold_trending_repos_daily` | Top 10 repositories per day by new stars, under their current name |
+| gold | `gold_event_type_daily` | Events, actors and repositories per day and event type |
+
+How it stays correct:
+
+- **Incremental on load time, not event time.** Models select rows by `ingested_at`, so a
+  backfilled hour from last year flows through like a new one. Gold recomputes every day
+  that received new events, so late events never double count.
+- **Deduplication without memory blow-ups.** Bronze drops identical copies inside one file and
+  counts them. Silver keeps the latest copy across files by finding it on narrow columns
+  (`event_id`, `ingested_at`) and joining back. Ranking full rows with their JSON payloads
+  exceeded Trino's per-query memory on a 24-hour backfill.
+- **Schema drift handled in one place.** A merged pull request is `action = 'merged'` in recent
+  data and `action = 'closed'` with `merged = true` in older data; `is_merged` covers both.
+- **SCD2 from history, not snapshots.** `dim_repo` is rebuilt from events with a
+  gaps-and-islands query, so backfills and re-runs give the same answer. A dbt snapshot only
+  records what it sees when it runs.
+- **Tests that found real issues:** 28 tests, including reconciliation of gold against silver,
+  one current version per repository, and contiguous SCD2 versions. The `repo_id` not-null
+  test surfaced ForkEvents from hidden (private) repositories; they stay in silver and are
+  left out of repository models, so the test warns instead of failing.
+
+Results on 51 bronze hours (2026-11-29 to 2026-12-03):
+
+| Metric | Value |
+|---|---|
+| Events in silver | 267,939 |
+| Repository-days in gold | 163,683 |
+| Repositories in `dim_repo` | 144,373, of which 131 renamed in the window (for example `pypa/packaging.python.org` to `python/packaging.python.org`) |
+| Full rebuild (`dbt build --full-refresh`) | about 50 s for 8 models and 28 tests |
+
+Run dbt from your laptop against the same Trino (port 8090):
+
+```bash
+pip install "dbt-core==1.12.7" "dbt-trino==1.12.0"
+cd dbt && dbt build --profiles-dir .
 ```
 
 ## Profiles
@@ -159,7 +211,8 @@ airflow/dags/        DAGs
 jobs/                Spark job code (runs through Spark Connect)
 infra/spark/         Spark image and spark-defaults.conf
 infra/trino/         Trino catalog config
-infra/airflow/       Airflow image and extra Python packages
+infra/airflow/       Airflow image, extra Python packages and a dbt virtualenv
+dbt/                 dbt project: silver and gold models, tests
 tests/               DAG integrity tests (run in CI)
 .github/workflows/   CI: ruff, compose validation, DAG tests
 ```
@@ -177,7 +230,7 @@ tests/               DAG integrity tests (run in CI)
 
 - [x] Base environment running locally, smoke test green
 - [x] Ingest GitHub Archive hourly files into `raw`, then the bronze layer
-- [ ] Silver and gold layers with dbt, SCD Type 2 and data tests
+- [x] Silver and gold layers with dbt, SCD Type 2 and data tests
 - [ ] Backfill, compaction and benchmarks
 - [ ] E-wallet CDC streaming: Debezium, Kafka, Flink, ClickHouse
 - [ ] Observability, lineage, data contracts, Kubernetes

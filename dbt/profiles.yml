@@ -1,0 +1,15 @@
+# From your laptop dbt reaches Trino on localhost:8090; inside Docker the Airflow
+# containers set TRINO_HOST=trino and TRINO_PORT=8080.
+lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: trino
+      method: none
+      user: dbt
+      host: "{{ env_var('TRINO_HOST', 'localhost') }}"
+      port: "{{ env_var('TRINO_PORT', '8090') | as_number }}"
+      http_scheme: http
+      database: lake
+      schema: silver
+      threads: 4

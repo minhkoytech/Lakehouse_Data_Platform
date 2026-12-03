@@ -6,7 +6,8 @@ storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Co
 > **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
 > dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
 > of 2024 data ([benchmarks](benchmarks/README.md)). **In progress: e-wallet CDC streaming**
-> (Postgres to Debezium to Kafka to Flink to Iceberg runs end to end; ClickHouse is next).
+> (Postgres to Debezium to Kafka to Flink, into Iceberg and into ClickHouse with a live Grafana
+> dashboard; fraud rules and reconciliation are next).
 
 ## Architecture
 
@@ -39,7 +40,9 @@ flowchart LR
 | `redpanda-console` | Topics, messages (Avro decoded) and schemas in the browser | http://localhost:8085 |
 | `debezium` | Kafka Connect with the Debezium Postgres connector | REST http://localhost:8083 |
 | `wallet-generator` | Synthetic wallet traffic, 20 operations per second by default | |
-| `flink-*` | Flink 1.20 session cluster running the CDC to Iceberg job | UI http://localhost:8082 |
+| `flink-*` | Flink 1.20 session cluster: CDC to Iceberg job, analytics feed job | UI http://localhost:8082 |
+| `clickhouse` | Real-time analytics store, reads the feed topic with its Kafka engine | HTTP http://localhost:8123, native `localhost:9004` |
+| `grafana` | Real-time payments dashboard (anonymous read-only; admin login in `.env`) | http://localhost:3000 |
 
 Logins are in `.env`: the S3 keys for the RustFS console, and `AIRFLOW_ADMIN_USER` /
 `AIRFLOW_ADMIN_PASSWORD` for Airflow.
@@ -203,9 +206,14 @@ pipeline in 20 minutes. Highlights from [benchmarks/README.md](benchmarks/README
 ## Project 2: e-wallet CDC (in progress)
 
 A simulated e-wallet writes to Postgres. Debezium captures every row change from the
-write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry. A Flink
-job mirrors the topics into Iceberg tables `lake.wallet.*`, which Trino queries next to the
-GitHub lakehouse.
+write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry. Two Flink
+jobs consume them:
+
+- one mirrors the topics into Iceberg tables `lake.wallet.*`, which Trino queries next to the
+  GitHub lakehouse;
+- the other feeds completed transactions to ClickHouse, behind a live Grafana dashboard.
+
+![Real-time payments dashboard](docs/images/wallet-realtime-dashboard.png)
 
 ```mermaid
 flowchart LR
@@ -216,6 +224,9 @@ flowchart LR
     RP --> FL["Flink 1.20<br/>debezium-avro-confluent"]
     SR --> FL
     FL -- "upsert by primary key,<br/>commit per checkpoint" --> IC[("Iceberg<br/>lake.wallet.*")]
+    FL -- "completed transactions<br/>(upsert-kafka, JSON)" --> FEED["Redpanda<br/>wallet.analytics.transactions"]
+    FEED -- "Kafka engine +<br/>materialized view" --> CH[("ClickHouse<br/>ReplacingMergeTree")]
+    CH --> GF["Grafana<br/>dashboard"]
 ```
 
 **The source system behaves like a wallet backend** (`wallet/`):
@@ -264,6 +275,27 @@ flowchart LR
 - Every commit adds a data file and an equality-delete file per table (15 of each after 15
   checkpoints), so `lake.wallet.*` is in the nightly `lakehouse_maintenance` compaction.
 
+**Real-time analytics: ClickHouse and Grafana:**
+
+- **Flink job `wallet-analytics-feed`** (`infra/flink/sql/wallet_analytics_feed.sql`) keeps
+  each transaction's final state (`succeeded` or `failed`), drops the transient `pending`
+  rows, and writes flat JSON to `wallet.analytics.transactions` with `upsert-kafka`, keyed by
+  `txn_id`. It has its own consumer group from the earliest offset, so the feed carries the
+  full history and restarts independently of the Iceberg job.
+- **ClickHouse reads the topic itself** (`infra/clickhouse/initdb/01-wallet.sql`). A Kafka
+  engine table consumes it, and a materialized view writes each block into `wallet.transactions`,
+  a `ReplacingMergeTree`. A replayed transaction is a second row with the same sorting key; it
+  collapses in background merges, and the dashboard reads with `FINAL` for exact numbers.
+  Messages that do not parse go to `wallet.transactions_errors` instead of stopping the
+  consumer (`kafka_handle_error_mode = 'stream'`).
+- **End-to-end latency is measured, not guessed.** Each row records `ingested_at`. The time
+  from `created_at` (Postgres commit) to `ingested_at` covers Postgres, Debezium, Kafka, Flink,
+  Kafka and ClickHouse.
+- **Grafana is provisioned from files** (`infra/grafana/`): the plugin is installed at image
+  build, and the data source and dashboard are loaded at start. It reads through a read-only
+  ClickHouse user (`grafana`, `readonly = 2`). Anonymous users get Viewer access, because the
+  port is bound to `127.0.0.1`; editing needs the admin login from `.env`.
+
 **Runbook: re-bootstrap CDC** (`wallet/runbooks/rebootstrap_cdc.sh`). It stops traffic and the
 job, stops the connector, drops its offsets and replication slot, deletes the topics, the Flink
 consumer group and `lake.wallet.*`, sets `REPLICA IDENTITY FULL`, then resumes. The result is a
@@ -281,18 +313,22 @@ on update events without a "before" image.
 | Schema evolution under traffic (`wallet/drills/schema_evolution.sql`) | `ADD COLUMN channel`: registry moved to version 2 under BACKWARD compatibility, connector kept running |
 | `kill -9` of Kafka Connect for 60 s under traffic | No loss: 11,846 ledger rows in Postgres = 11,846 distinct keys in Kafka. 100 events were replayed (at-least-once). The replication slot held 2.4 MB of WAL meanwhile and caught up |
 | `kill -9` of the Flink TaskManager under traffic | Job restored from checkpoint 14; afterwards 9 of 9 checks still equal (93,745 transactions, 177,612 ledger lines, 0 duplicate keys) |
+| ClickHouse against Postgres, traffic paused | 4 of 4 equal: 122,080 completed transactions (116,847 succeeded, 5,233 failed), succeeded amount 60,039,166,000 VND; 0 parse errors |
+| End-to-end latency, Postgres commit to ClickHouse row, about 19 transactions/s | p50 1.12 s, p95 1.93 s, p99 2.21 s, max 2.67 s (3,467 transactions) |
+| Grafana | Data source healthy; all 10 dashboard queries run without errors |
 
-Run it (the stream services need about 6 GB of RAM; stop the batch services if memory is tight):
+Run it (the stream services need about 7 GB of RAM; stop the batch services if memory is tight):
 
 ```bash
 docker compose stop spark airflow-apiserver airflow-scheduler airflow-dag-processor
 docker compose --profile stream build
 docker compose --profile stream up -d wallet-db redpanda redpanda-console debezium \
-  wallet-cdc-init wallet-generator flink-jobmanager flink-taskmanager flink-sql-submit
-docker compose --profile stream logs -f flink-sql-submit   # "submitted wallet-cdc-to-iceberg"
+  wallet-cdc-init wallet-generator flink-jobmanager flink-taskmanager flink-sql-submit \
+  clickhouse grafana
+docker compose --profile stream logs -f flink-sql-submit   # "submitted wallet-..." per job
 ```
 
-Flink's web UI is at http://localhost:8082.
+Flink's web UI is at http://localhost:8082; the dashboard is at http://localhost:3000.
 
 ## Profiles
 
@@ -300,8 +336,8 @@ Flink's web UI is at http://localhost:8082.
 
 - Empty: only the core services (storage, catalog and Trino).
 - `batch`: core plus Spark and Airflow. This is the default.
-- `stream`: the e-wallet CDC services (Postgres, Redpanda, Console, Debezium, generator, Flink).
-  ClickHouse will join it. Use `COMPOSE_PROFILES=batch,stream` to run everything.
+- `stream`: the e-wallet services (Postgres, Redpanda, Console, Debezium, generator, Flink,
+  ClickHouse, Grafana). Use `COMPOSE_PROFILES=batch,stream` to run everything.
 
 ## Design decisions
 
@@ -339,7 +375,10 @@ dbt/                 dbt project: silver and gold models, tests
 benchmarks/          query benchmark script, results and write-up
 wallet/              e-wallet schema, traffic generator, Debezium connector config, drills
 infra/debezium/      Kafka Connect image: Debezium plus the Confluent Avro converter
-infra/flink/         Flink image (Kafka, Avro-Confluent, Iceberg jars), CDC job SQL, submit script
+infra/flink/         Flink image (Kafka, Avro-Confluent, Iceberg jars), job SQL, submit script
+infra/clickhouse/    ClickHouse schema: Kafka engine, materialized views, read-only user
+infra/grafana/       Grafana image with the ClickHouse plugin, provisioning, dashboard JSON
+docs/images/         screenshots used in this README
 tests/               DAG integrity tests (run in CI)
 .github/workflows/   CI: ruff, compose validation, DAG tests
 ```
@@ -361,7 +400,7 @@ tests/               DAG integrity tests (run in CI)
 - [x] Backfill, compaction and benchmarks
 - [x] E-wallet source system and CDC: Postgres, Debezium, Kafka (Redpanda), Avro, schema registry
 - [x] Flink: CDC to Iceberg (upserts and deletes, PII masked, exactly-once commits)
-- [ ] Real-time payment volume to ClickHouse and Grafana
+- [x] Real-time payment volume to ClickHouse and Grafana (p95 about 2 s end to end)
 - [ ] Fraud rules and daily ledger reconciliation
 - [ ] Failure drills and load test for the streaming path
 - [ ] Observability, lineage, data contracts, Kubernetes

@@ -1,21 +1,17 @@
 #!/bin/bash
-# Submits the e-wallet CDC job to the Flink session cluster, unless it is already running.
-# Safe to run again: a second copy of the job would write every change twice.
+# Submits every job in /opt/flink/sql/*.sql to the Flink session cluster, skipping jobs that
+# already run. Each file names its job with SET 'pipeline.name' = '...'.
+# Safe to run again: a second copy of a job would write every change twice.
 set -euo pipefail
 
 JOBMANAGER="${JOBMANAGER_HOST:-flink-jobmanager}"
 REST="http://${JOBMANAGER}:8081"
-JOB_NAME="wallet-cdc-to-iceberg"
+SQL_DIR="${SQL_DIR:-/opt/flink/sql}"
 
 until curl -fs "${REST}/overview" > /dev/null; do
     echo "waiting for the Flink JobManager..."
     sleep 5
 done
-
-if curl -fs "${REST}/jobs/overview" | grep -q "\"name\":\"${JOB_NAME}\",[^}]*\"state\":\"RUNNING\""; then
-    echo "job ${JOB_NAME} is already running; nothing to do"
-    exit 0
-fi
 
 # Client-only configuration: talk to the session cluster over REST.
 conf_dir=$(mktemp -d)
@@ -31,10 +27,20 @@ execution:
   target: remote
 EOF
 
-# The salt for phone-number hashes comes from the environment, never from the repository.
-job_sql=$(mktemp --suffix=.sql)
-sed "s/__PII_SALT__/${PII_SALT:?set PII_SALT}/g" /opt/flink/sql/wallet_to_iceberg.sql > "${job_sql}"
-
-FLINK_CONF_DIR="${conf_dir}" /opt/flink/bin/sql-client.sh -f "${job_sql}"
-rm -f "${job_sql}"
-echo "submitted ${JOB_NAME}"
+for sql_file in "${SQL_DIR}"/*.sql; do
+    job_name=$(sed -n "s/^SET 'pipeline.name' = '\(.*\)';/\1/p" "${sql_file}")
+    if [ -z "${job_name}" ]; then
+        echo "skipping ${sql_file}: no SET 'pipeline.name'"
+        continue
+    fi
+    if curl -fs "${REST}/jobs/overview" | grep -q "\"name\":\"${job_name}\",[^}]*\"state\":\"RUNNING\""; then
+        echo "job ${job_name} is already running; nothing to do"
+        continue
+    fi
+    # The salt for phone-number hashes comes from the environment, never from the repository.
+    job_sql=$(mktemp --suffix=.sql)
+    sed "s/__PII_SALT__/${PII_SALT:?set PII_SALT}/g" "${sql_file}" > "${job_sql}"
+    FLINK_CONF_DIR="${conf_dir}" /opt/flink/bin/sql-client.sh -f "${job_sql}"
+    rm -f "${job_sql}"
+    echo "submitted ${job_name}"
+done

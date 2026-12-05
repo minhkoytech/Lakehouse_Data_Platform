@@ -9,6 +9,10 @@ merchant payments and refunds against Postgres, the way a wallet backend would:
 - clients retry: some requests are sent twice with the same idempotency key, and the unique
   index turns the second one into a no-op.
 
+WORKERS processes share TXN_PER_SECOND, each with its own connection, for load tests. A worker
+that loses its connection reconnects; one that crashes stops the generator, so Docker restarts
+it.
+
 All names and phone numbers are random and fictitious.
 """
 
@@ -166,6 +170,7 @@ class WalletTraffic:
 
     # ---------------------------------------------------------------- setup
     def seed(self, users: int, merchants: int) -> None:
+        """Create users, wallets and merchants on an empty database, then load their ids."""
         with self.conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM users")
             if cur.fetchone()[0] == 0:
@@ -185,18 +190,22 @@ class WalletTraffic:
                             "INSERT INTO merchants (name, category) VALUES (%s, %s)",
                             (f"Merchant {i + 1:04d}", self.rng.choice(MERCHANT_CATEGORIES)),
                         )
+            cur.execute("SELECT count(*) FROM ledger_entries")
+            fresh = cur.fetchone()[0] == 0
+        self.load()
+        if fresh:
+            # Give every wallet some money so transfers mostly succeed from the start.
+            for wallet_id in self.wallet_ids:
+                self.execute("topup", random_amount("topup", self.rng), to_wallet=wallet_id)
+
+    def load(self) -> None:
+        with self.conn.cursor() as cur:
             cur.execute("SELECT wallet_id FROM wallets ORDER BY wallet_id")
             self.wallet_ids = [r[0] for r in cur.fetchall()]
             cur.execute("SELECT merchant_id FROM merchants ORDER BY merchant_id")
             self.merchant_ids = [r[0] for r in cur.fetchall()]
             cur.execute("SELECT user_id FROM users ORDER BY user_id")
             self.user_ids = [r[0] for r in cur.fetchall()]
-            cur.execute("SELECT count(*) FROM ledger_entries")
-            fresh = cur.fetchone()[0] == 0
-        if fresh:
-            # Give every wallet some money so transfers mostly succeed from the start.
-            for wallet_id in self.wallet_ids:
-                self.execute("topup", random_amount("topup", self.rng), to_wallet=wallet_id)
 
     # ---------------------------------------------------------------- one operation
     def execute(
@@ -222,6 +231,14 @@ class WalletTraffic:
             )
             if cur.fetchone() is None:
                 return "duplicate"
+            if from_wallet is not None and to_wallet is not None:
+                # Lock both wallets in id order first. Two opposite transfers running at the
+                # same time would otherwise each lock one wallet and wait for the other.
+                cur.execute(
+                    "SELECT wallet_id FROM wallets WHERE wallet_id = ANY(%s) "
+                    "ORDER BY wallet_id FOR NO KEY UPDATE",
+                    ([from_wallet, to_wallet],),
+                )
             if from_wallet is not None:
                 # Debit only if the money is there: the check and the update are one statement.
                 cur.execute(
@@ -322,7 +339,10 @@ class FraudInjector:
         self.queue: list[tuple[float, int, uuid.UUID, Step]] = []
         self.remaining: dict[uuid.UUID, int] = {}
         self.seq = itertools.count()
-        with traffic.conn.cursor() as cur:
+
+    @staticmethod
+    def create_table(conn) -> None:
+        with conn.cursor() as cur:
             # completed_at stays NULL when the generator stops mid-scenario; the evaluation
             # leaves such scenarios out instead of counting them as missed.
             cur.execute(
@@ -388,41 +408,113 @@ def connect(dsn: str, attempts: int = 60):
     raise RuntimeError("unreachable")
 
 
+def next_slot(next_at: float, interval: float, now: float, max_lag: float = 1.0) -> float:
+    """When the next operation is due. After a stall (a slow database, a restart) the worker
+    catches up by at most `max_lag` seconds of operations instead of firing the whole backlog
+    in one burst."""
+    return max(next_at + interval, now - max_lag)
+
+
+def run_worker(
+    index: int, workers: int, dsn: str, rate: float, fraud_per_hour: float, seed, stop
+) -> None:
+    """One generator process with its own connection, running rate / workers operations/s."""
+    import psycopg
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # the parent decides when to stop
+    traffic = WalletTraffic(connect(dsn), random.Random(seed + index if seed is not None else None))
+    traffic.load()
+    # Fraud scenarios come from worker 0 only, so their rate does not depend on the workers.
+    fraud = FraudInjector(traffic, fraud_per_hour) if index == 0 else None
+
+    interval = workers / rate
+    next_at = last_report = time.monotonic()
+    while not stop.is_set():
+        try:
+            traffic.counts[traffic.step()] += 1
+            if fraud:
+                fraud.tick()
+        except psycopg.errors.TransactionRollbackError:
+            # Deadlock or serialization failure: Postgres rolled the operation back. A client
+            # would retry; here it only counts.
+            traffic.counts["rolled_back"] += 1
+        except psycopg.OperationalError as exc:
+            # The database went away (restart, failover). Whether the operation in flight
+            # committed is unknown to the client; Postgres stays the source of truth.
+            traffic.counts["connection_lost"] += 1
+            log.warning("worker %s lost its connection (%s); reconnecting", index, exc)
+            traffic.conn = connect(dsn)
+        now = time.monotonic()
+        next_at = next_slot(next_at, interval, now)
+        time.sleep(max(0.0, next_at - now))
+        if now - last_report >= 30:
+            log.info("worker %s totals: %s", index, dict(traffic.counts))
+            last_report = now
+    log.info("worker %s stopped; totals: %s", index, dict(traffic.counts))
+
+
 def main() -> None:
+    import multiprocessing
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     dsn = (
         f"host={os.environ.get('WALLET_DB_HOST', 'wallet-db')} dbname=wallet user=wallet "
         f"password={os.environ['WALLET_DB_PASSWORD']}"
     )
     rate = float(os.environ.get("TXN_PER_SECOND", "20"))
-    seed = os.environ.get("RANDOM_SEED")
-    traffic = WalletTraffic(connect(dsn), random.Random(int(seed) if seed else None))
-    traffic.seed(
+    workers = int(os.environ.get("WORKERS", "1"))
+    seed = int(os.environ["RANDOM_SEED"]) if os.environ.get("RANDOM_SEED") else None
+    fraud_per_hour = float(os.environ.get("FRAUD_SCENARIOS_PER_HOUR", "12"))
+
+    conn = connect(dsn)
+    WalletTraffic(conn, random.Random(seed)).seed(
         int(os.environ.get("SEED_USERS", "2000")), int(os.environ.get("SEED_MERCHANTS", "200"))
     )
+    FraudInjector.create_table(conn)
+    conn.close()
 
-    running = True
+    ctx = multiprocessing.get_context("spawn")
+    stop = ctx.Event()
+    stopping = False
 
-    def stop(*_: object) -> None:
-        nonlocal running
-        running = False
+    def request_stop(*_: object) -> None:
+        # Only set a flag here: Event.set() from a signal handler can deadlock with an
+        # Event.wait() it interrupted, and Docker then kills the generator after 10 s.
+        nonlocal stopping
+        stopping = True
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
 
-    fraud = FraudInjector(traffic, float(os.environ.get("FRAUD_SCENARIOS_PER_HOUR", "12")))
-
-    log.info("generating about %s operations per second", rate)
-    interval, next_at, last_report = 1 / rate, time.monotonic(), time.monotonic()
-    while running:
-        traffic.counts[traffic.step()] += 1
-        fraud.tick()
-        next_at += interval
-        time.sleep(max(0.0, next_at - time.monotonic()))
-        if time.monotonic() - last_report >= 30:
-            log.info("totals: %s", dict(traffic.counts))
-            last_report = time.monotonic()
-    log.info("stopped; totals: %s", dict(traffic.counts))
+    log.info("generating about %s operations per second with %s worker(s)", rate, workers)
+    procs = [
+        ctx.Process(
+            target=run_worker,
+            args=(i, workers, dsn, rate, fraud_per_hour, seed, stop),
+            name=f"worker-{i}",
+        )
+        for i in range(workers)
+    ]
+    for proc in procs:
+        proc.start()
+    failed = False
+    while not stopping:
+        if any(not proc.is_alive() for proc in procs):
+            # A worker crashed: stop the others and exit non-zero, so Docker restarts us.
+            log.error("a worker exited unexpectedly; stopping")
+            failed = True
+            break
+        time.sleep(0.5)
+    stop.set()
+    # Docker waits 10 s after SIGTERM before it kills the container.
+    deadline = time.monotonic() + 8
+    for proc in procs:
+        proc.join(timeout=max(0.1, deadline - time.monotonic()))
+        if proc.is_alive():
+            proc.terminate()
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -273,11 +273,16 @@ services:
 
   # ---------------------------------------------------------------- stream: e-wallet CDC
   # Source OLTP database. Logical decoding feeds Debezium through the wallet_cdc publication.
+  # A replication slot keeps WAL until its consumer confirms it, so a stalled connector would
+  # fill this disk (about 10 MB a minute at 20 transactions/s). max_slot_wal_keep_size caps
+  # that at 4 GB, hours of normal traffic: past it Postgres invalidates the slot and the
+  # connector fails, and the re-bootstrap runbook takes a new snapshot. Losing the slot is
+  # cheaper than taking down the database the wallet runs on.
   wallet-db:
     profiles: [stream]
     image: postgres:16.16-alpine
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_wal_senders=4",
-              "-c", "max_replication_slots=4"]
+              "-c", "max_replication_slots=4", "-c", "max_slot_wal_keep_size=4GB"]
     environment:
       POSTGRES_USER: wallet
       POSTGRES_PASSWORD: ${WALLET_DB_PASSWORD:?set WALLET_DB_PASSWORD in .env}
@@ -366,6 +371,10 @@ services:
       CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "1"
       CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "1"
       CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      # After losing the broker, Connect holds the lost task for this long before assigning it
+      # again (default 5 minutes, meant for multi-worker rolling restarts). With one worker it
+      # only meant 5 minutes without CDC after the kafka-broker-down drill.
+      CONNECT_SCHEDULED_REBALANCE_MAX_DELAY_MS: "10000"
       # Connector configs reference ${env:...}, so secrets never pass through the REST API.
       CONNECT_CONFIG_PROVIDERS: env
       CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
@@ -378,6 +387,14 @@ services:
         condition: service_healthy
       wallet-db:
         condition: service_healthy
+    # Healthy once the REST API answers. The script also restarts a FAILED task, and the whole
+    # worker when the connector says RUNNING but has written no heartbeat for 2 minutes.
+    healthcheck:
+      test: ["CMD", "/kafka/liveness.sh"]
+      interval: 30s
+      timeout: 50s
+      retries: 3
+      start_period: 60s
     mem_limit: 1536m
     restart: unless-stopped
 
@@ -388,7 +405,8 @@ services:
     image: lakehouse-platform/wallet:local
     command: ["python", "register_connector.py"]
     depends_on:
-      - debezium
+      debezium:
+        condition: service_healthy
     restart: "no"
 
   wallet-generator:
@@ -398,6 +416,8 @@ services:
     environment:
       WALLET_DB_PASSWORD: ${WALLET_DB_PASSWORD:?set WALLET_DB_PASSWORD in .env}
       TXN_PER_SECOND: ${WALLET_TXN_PER_SECOND:-20}
+      # Parallel processes sharing TXN_PER_SECOND; the load test gives each 100 per second.
+      WORKERS: ${WALLET_GENERATOR_WORKERS:-1}
       # Labelled fraud scenarios (ground truth in table fraud_scenarios); 0 turns them off.
       FRAUD_SCENARIOS_PER_HOUR: ${WALLET_FRAUD_SCENARIOS_PER_HOUR:-30}
     depends_on:
@@ -436,7 +456,6 @@ services:
         parallelism.default: 1
         state.backend.type: hashmap
         state.checkpoints.dir: file:///opt/flink/checkpoints
-        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
         restart-strategy.type: exponential-delay
     ports:
       - "127.0.0.1:8082:8081" # Flink web UI
@@ -458,7 +477,9 @@ services:
     mem_limit: 2304m
     restart: unless-stopped
 
-  # Submits the job once the cluster and the CDC topics are up; skips if it already runs.
+  # Submits the jobs once the cluster and the CDC topics are up, then keeps watching: a job
+  # that has gone (a JobManager restart loses every job) is resumed from its checkpoint.
+  # Stop this service before cancelling a job on purpose.
   flink-sql-submit:
     profiles: [stream]
     image: lakehouse-platform/flink:1.20.5
@@ -466,16 +487,19 @@ services:
     entrypoint: ["bash", "/opt/flink/submit.sh"]
     environment:
       PII_SALT: ${PII_SALT:?set PII_SALT in .env}
+      WATCH_INTERVAL: "30"
     volumes:
       # Mounted, so a changed or new job needs no image rebuild.
       - ./infra/flink/sql:/opt/flink/sql:ro
       - ./infra/flink/submit.sh:/opt/flink/submit.sh:ro
+      # To resume each job from its newest checkpoint, and delete those of earlier runs.
+      - flink-checkpoints:/opt/flink/checkpoints
     depends_on:
       flink-taskmanager:
         condition: service_started
       wallet-cdc-init:
         condition: service_completed_successfully
-    restart: "no"
+    restart: unless-stopped
 
   # Real-time analytics store, fed from Kafka by its own Kafka engine (infra/clickhouse/).
   clickhouse:

@@ -13,3 +13,5 @@ RUN wget -q -O /tmp/avro.zip \
 FROM quay.io/debezium/connect:3.7.1.Final
 # Each directory under the plugin path is one isolated plugin.
 COPY --from=fetch /tmp/avro-converter /kafka/connect/confluent-avro-converter
+# Healthcheck and liveness probe, see the script.
+COPY --chmod=755 liveness.sh /kafka/liveness.sh

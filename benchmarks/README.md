@@ -3,6 +3,8 @@
 Setup: one laptop (Core Ultra 7 155H, 32 GB RAM), Docker Desktop with about 15 GB for the
 stack. Trino 484 single node with 6 GB; Spark 4.0.1 in local mode with a 4 GB driver.
 
+The streaming path's failure drills and load test are in [streaming.md](streaming.md).
+
 ## Ingest: 2024-11-29 against 2026-11-29
 
 | | 2026-11-29 | 2024-11-29 |

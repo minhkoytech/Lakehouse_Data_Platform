@@ -5,10 +5,12 @@ storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Co
 
 > **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
 > dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
-> of 2024 data ([benchmarks](benchmarks/README.md)). **In progress: e-wallet CDC streaming**
-> (Postgres to Debezium to Kafka to Flink, into Iceberg and into ClickHouse with a live Grafana
-> dashboard, real-time fraud rules and a daily reconciliation; failure drills and a load test
-> are next).
+> of 2024 data ([benchmarks](benchmarks/README.md)). **E-wallet CDC streaming running end to
+> end** (Postgres to Debezium to Kafka to Flink, into Iceberg and into ClickHouse with a live
+> Grafana dashboard, real-time fraud rules and a daily reconciliation). Nothing was lost or
+> duplicated in six failure drills, and p95 latency stayed under 2 s up to 1,367 operations
+> per second ([streaming benchmarks](benchmarks/streaming.md)). **Next: observability,
+> lineage and data contracts.**
 
 ## Architecture
 
@@ -39,7 +41,7 @@ flowchart LR
 | `wallet-db` | E-wallet Postgres (profile `stream`), logical replication on | `localhost:5433`, user `wallet` |
 | `redpanda` | Kafka API broker with a Confluent-compatible schema registry | Kafka `localhost:19092`, registry http://localhost:18081 |
 | `redpanda-console` | Topics, messages (Avro decoded) and schemas in the browser | http://localhost:8085 |
-| `debezium` | Kafka Connect with the Debezium Postgres connector | REST http://localhost:8083 |
+| `debezium` | Kafka Connect with the Debezium Postgres connector; its healthcheck restarts a stalled worker | REST http://localhost:8083 |
 | `wallet-generator` | Synthetic wallet traffic, 20 operations per second by default | |
 | `flink-*` | Flink 1.20 session cluster: CDC to Iceberg, analytics feed and fraud rules jobs | UI http://localhost:8082 |
 | `clickhouse` | Real-time analytics store, reads the feed topic with its Kafka engine | HTTP http://localhost:8123, native `localhost:9004` |
@@ -204,7 +206,7 @@ pipeline in 20 minutes. Highlights from [benchmarks/README.md](benchmarks/README
 | Events of one repository | 0.487 s, 40.7 MB read | 0.119 s, 7.5 MB read |
 | Top repositories of the day | 0.395 s from silver | 0.069 s from gold |
 
-## Project 2: e-wallet CDC (in progress)
+## Project 2: e-wallet CDC
 
 A simulated e-wallet writes to Postgres. Debezium captures every row change from the
 write-ahead log and publishes it to Kafka topics as Avro, with schemas in a registry. Three
@@ -277,8 +279,10 @@ flowchart LR
   (`09******12`) plus a salted SHA-256 for joins; the salt comes from `PII_SALT` in `.env`.
 - Debezium sends `TIMESTAMPTZ` as ISO-8601 strings; the job converts them to `TIMESTAMP_LTZ`
   (Iceberg `timestamptz`) in UTC.
-- `flink-sql-submit` submits the job once the cluster and topics are up, and does nothing if
-  the job already runs. A second copy would write every change twice.
+- `flink-sql-submit` submits the jobs once the cluster and topics are up, then keeps watching.
+  A job that is there is left alone, since a second copy would write every change twice. A
+  lost one, after a JobManager restart for example, is resubmitted from its newest checkpoint
+  (`infra/flink/submit.sh`, and the failure drills below).
 - Every commit adds a data file and an equality-delete file per table (15 of each after 15
   checkpoints), so `lake.wallet.*` is in the nightly `lakehouse_maintenance` compaction.
 
@@ -352,6 +356,55 @@ flowchart LR
   catch up before the run is marked failed. Trigger with `{"day": "YYYY-MM-DD"}` to check
   another day, or today so far.
 
+**Failure drills** (`wallet/drills/failure_drills.py`, full write-up in
+[benchmarks/streaming.md](benchmarks/streaming.md)). Six scripted drills each take one
+component down for 60 s under traffic. They measure the recovery, then run the
+reconciliation's 16 checks:
+
+| Drill | Running again after | Then caught up: ClickHouse / Iceberg | Recovery | Reconciliation |
+|---|---|---|---|---|
+| Kafka broker (Redpanda) stopped | 4 s | 53 s / 3 s | Flink: 0 restarts | 16 of 16 equal |
+| Source Postgres stopped | 4 s | 19 s / 20 s | Flink: 0 restarts | 16 of 16 equal |
+| Kafka Connect killed (`kill -9`) | 22 s | 4 s / 11 s | Flink: 0 restarts | 16 of 16 equal |
+| Flink TaskManager killed | 25 s | 3 s / 28 s | Flink: 15 restarts in place | 16 of 16 equal |
+| Flink JobManager killed (no HA) | 39 s | 3 s / 28 s | Flink: 3 jobs lost, resubmitted from checkpoints | 16 of 16 equal |
+| ClickHouse stopped | 4 s | 3 s / 3 s | Flink: 0 restarts | 16 of 16 equal |
+
+The first run passed three drills out of six, and the fixes are the point of the exercise:
+
+- **A silent CDC stall.** After Postgres restarted, the connector reported RUNNING for 25
+  minutes while nothing moved, and the replication slot grew by 256 MB. A thread dump traced
+  it to the Connect worker's reader of its offsets topic. Debezium now has a liveness probe
+  (`infra/debezium/liveness.sh`): no heartbeat for 2 minutes while the connector says RUNNING
+  restarts the worker, and a FAILED task is restarted. `max_slot_wal_keep_size` caps what a
+  stalled slot can keep on the source database's disk.
+- **Five minutes without CDC after a broker restart**, from Kafka Connect's rebalance delay
+  (`scheduled.rebalance.max.delay.ms`); now 10 s for this single worker.
+- **Jobs lost with the JobManager.** `flink-sql-submit` now resubmits them from their newest
+  checkpoint. Along the way: checkpoint retention had never reached the jobs, because the SQL
+  client builds their configuration itself. And one restored fraud-rule state crash-looped
+  with a `NullPointerException`. A resumed job that keeps failing now has its checkpoint
+  quarantined and restarts from its committed Kafka offsets.
+
+**Load test** (`wallet/drills/load_test.py`). The rate goes up in steps, from 50 to 1,600
+operations per second, each measured for 2 minutes:
+
+| Committed per second | Latency to ClickHouse p50 / p95 | Peak Iceberg lag | Rows in ClickHouse |
+|---|---|---|---|
+| 50 | 1.1 s / 1.9 s | 30 s | 6,179 of 6,179 |
+| 400 | 1.0 s / 1.6 s | 25 s | 52,682 of 52,682 |
+| 800 | 1.1 s / 1.7 s | 29 s | 107,843 of 107,843 |
+| 1,165 | 1.1 s / 1.6 s | 32 s | 156,632 of 156,632 |
+| 1,367 (target 1,600: source limit) | 1.0 s / 1.6 s | 25 s | 191,434 of 191,434 |
+
+- The pipeline kept up at every rate the source produced, about 7,000 change events a second
+  at the top step, and latency did not grow with the rate.
+- The source gave out first: the generator and Postgres committed 85% of the 1,600/s target,
+  on about 10 of the laptop's 22 CPUs.
+- The busiest pipeline services at the top step were Debezium (2.1 cores; a Postgres
+  connector runs one task) and the Flink TaskManager (2.3 cores, three jobs at
+  parallelism 1). The pipeline's own limit needs a faster source to find.
+
 **Runbook: re-bootstrap CDC** (`wallet/runbooks/rebootstrap_cdc.sh`). It stops traffic and the
 job, stops the connector, drops its offsets and replication slot, deletes the topics, the Flink
 consumer group and `lake.wallet.*`, sets `REPLICA IDENTITY FULL`, then resumes. The result is a
@@ -387,6 +440,11 @@ docker compose --profile stream up -d wallet-db redpanda redpanda-console debezi
 docker compose --profile stream logs -f flink-sql-submit   # "submitted wallet-..." per job
 # after 20 minutes or more of traffic: recall, precision and detection delay per fraud rule
 docker compose --profile stream run --rm wallet-fraud-eval
+# from the repository root, Python 3.11+ (standard library only): the six failure drills
+# (both profiles up: the checks run in Airflow's image; about 25 minutes in all) and the
+# stepped load test
+python -m wallet.drills.failure_drills
+python -m wallet.drills.load_test --rates 50,100,200,400,800,1200,1600
 ```
 
 Flink's web UI is at http://localhost:8082; the dashboard is at http://localhost:3000. The
@@ -435,16 +493,18 @@ infra/spark/         Spark image and spark-defaults.conf
 infra/trino/         Trino catalog config
 infra/airflow/       Airflow image, extra Python packages and a dbt virtualenv
 dbt/                 dbt project: silver and gold models, tests
-benchmarks/          query benchmark script, results and write-up
+benchmarks/          batch query benchmarks; streaming failure drills and load test (streaming.md)
 wallet/              e-wallet schema, traffic generator with fraud scenarios, fraud evaluation,
-                     Debezium connector config, drills
-infra/debezium/      Kafka Connect image: Debezium plus the Confluent Avro converter
-infra/flink/         Flink image (Kafka, Avro-Confluent, Iceberg jars), job SQL, submit script
+                     Debezium connector config
+wallet/drills/       failure drills, the stepped load test (run from the host), schema evolution SQL
+infra/debezium/      Kafka Connect image: Debezium, the Confluent Avro converter, liveness probe
+infra/flink/         Flink image (Kafka, Avro-Confluent, Iceberg jars), job SQL, a script that
+                     submits the jobs and resubmits lost ones from their checkpoints
 infra/clickhouse/    ClickHouse schema: Kafka engine, materialized views, read-only user
 infra/grafana/       Grafana image with the ClickHouse plugin, provisioning, dashboard JSON
 docs/images/         screenshots used in this README
-tests/               DAG integrity tests (run in CI)
-.github/workflows/   CI: ruff, compose validation, DAG tests
+tests/               unit tests and DAG integrity tests (run in CI)
+.github/workflows/   CI: ruff, compose validation, dbt parse, tests
 ```
 
 ## Troubleshooting
@@ -466,5 +526,5 @@ tests/               DAG integrity tests (run in CI)
 - [x] Flink: CDC to Iceberg (upserts and deletes, PII masked, exactly-once commits)
 - [x] Real-time payment volume to ClickHouse and Grafana (p95 about 2 s end to end)
 - [x] Fraud rules and daily ledger reconciliation
-- [ ] Failure drills and load test for the streaming path
+- [x] Failure drills and load test for the streaming path
 - [ ] Observability, lineage, data contracts, Kubernetes

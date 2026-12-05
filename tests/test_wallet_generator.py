@@ -10,10 +10,20 @@ from wallet.generator import (
     FRAUD_KINDS,
     UNPAYABLE_AMOUNT,
     ledger_entries,
+    next_slot,
     plan_scenario,
     random_amount,
     random_phone,
 )
+
+
+def test_next_slot_keeps_the_pace() -> None:
+    assert next_slot(next_at=10.0, interval=0.05, now=10.01) == pytest.approx(10.05)
+
+
+def test_next_slot_limits_the_catch_up_after_a_stall() -> None:
+    # 30 s behind (a database restart): catch up at most 1 s, do not burst 30 s of work.
+    assert next_slot(next_at=10.0, interval=0.05, now=40.0) == pytest.approx(39.0)
 
 
 @pytest.mark.parametrize(

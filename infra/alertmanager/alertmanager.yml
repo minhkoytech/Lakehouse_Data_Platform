@@ -1,0 +1,35 @@
+# Alert routing. Locally nothing is sent anywhere: alerts are visible in the Alertmanager UI
+# (http://localhost:9093) and on the Grafana platform dashboard. In production the two
+# receivers would be a pager (severity page) and a team channel or ticket queue (ticket).
+route:
+  receiver: ticket
+  group_by: [alertname, pipeline]
+  # Also what keeps a symptom that fires a few seconds before its cause from paging: the
+  # alerting drills measured sink lag 7 s ahead of DebeziumConnectorDown, which then
+  # inhibits it before this wait is over.
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="page"]
+      receiver: page
+      repeat_interval: 1h
+
+receivers:
+  - name: page
+  - name: ticket
+
+# A broken component already pages through its own alert; the stale data it causes downstream
+# would only repeat that page.
+inhibit_rules:
+  - source_matchers: [alertname=~"WalletCdcStalled|DebeziumConnectorDown|RedpandaDown"]
+    target_matchers: [alertname=~"WalletSinkLagging|WalletLatencySloBurn"]
+    equal: [pipeline]
+  - source_matchers: [alertname="FlinkJobNotRunning"]
+    target_matchers: [alertname=~"WalletSinkLagging|FlinkJobRestarting"]
+    equal: [pipeline]
+  # A store that is down cannot be read either: the unreadable probe would page a second
+  # time for the same outage.
+  - source_matchers: [alertname="ClickHouseDown"]
+    target_matchers: [alertname="WalletSinkUnreadable", probe="clickhouse"]
+    equal: [pipeline]

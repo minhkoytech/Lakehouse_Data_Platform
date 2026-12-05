@@ -1,0 +1,106 @@
+# Lineage of the e-wallet streaming path, which no OpenLineage integration reports at
+# runtime: Debezium has none, the Flink SQL jobs go through the SQL client (Flink 1.20's
+# OpenLineage listener does not cover them), and ClickHouse materialized views emit nothing.
+#
+# So it is written down here and checked against the code it describes by
+# tests/test_lineage.py: a topic or table added to a job without a change here fails CI.
+# lineage-init (docker compose --profile lineage) sends it to Marquez (emit_static.py).
+#
+# Batch lineage needs no file like this: Airflow and dbt-ol report it on every run.
+
+# Job namespace, the same as Airflow's and dbt-ol's (AIRFLOW__OPENLINEAGE__NAMESPACE).
+namespace: lakehouse
+
+# Dataset namespaces, as in jobs/lineage.py.
+sources:
+  wallet-db: postgres://wallet-db:5432
+  kafka: kafka://redpanda:9092
+  lake: trino://trino:8080
+  clickhouse: clickhouse://clickhouse:8123
+
+jobs:
+  - name: wallet-cdc # the connector's name
+    integration: DEBEZIUM
+    type: CONNECTOR
+    code: wallet/connectors/wallet-cdc.json
+    description: >-
+      Debezium Postgres connector on Kafka Connect. Reads the WAL through the replication
+      slot wallet_cdc and writes every change as Avro to one topic per table.
+    inputs:
+      wallet-db:
+        - wallet.public.users
+        - wallet.public.wallets
+        - wallet.public.merchants
+        - wallet.public.transactions
+        - wallet.public.ledger_entries
+    outputs:
+      kafka:
+        - wallet.public.users
+        - wallet.public.wallets
+        - wallet.public.merchants
+        - wallet.public.transactions
+        - wallet.public.ledger_entries
+
+  - name: wallet-cdc-to-iceberg # Flink's pipeline.name
+    integration: FLINK
+    type: JOB
+    code: infra/flink/sql/wallet_to_iceberg.sql
+    description: >-
+      Mirrors the source tables into Iceberg in upsert mode, commits once per checkpoint
+      (30 s), and masks phone numbers on the way.
+    inputs:
+      kafka:
+        - wallet.public.users
+        - wallet.public.wallets
+        - wallet.public.merchants
+        - wallet.public.transactions
+        - wallet.public.ledger_entries
+    outputs:
+      lake:
+        - lake.wallet.users
+        - lake.wallet.wallets
+        - lake.wallet.merchants
+        - lake.wallet.transactions
+        - lake.wallet.ledger_entries
+
+  - name: wallet-analytics-feed
+    integration: FLINK
+    type: JOB
+    code: infra/flink/sql/wallet_analytics_feed.sql
+    description: Completed transactions as flat JSON for ClickHouse and the fraud rules.
+    inputs:
+      kafka: [wallet.public.transactions]
+    outputs:
+      kafka: [wallet.analytics.transactions]
+
+  - name: wallet-fraud-alerts
+    integration: FLINK
+    type: JOB
+    code: infra/flink/sql/wallet_fraud_alerts.sql
+    description: Fraud rules (MATCH_RECOGNIZE) over the analytics feed.
+    inputs:
+      kafka: [wallet.analytics.transactions]
+    outputs:
+      kafka: [wallet.fraud.alerts]
+
+  - name: clickhouse.wallet.transactions_queue # the Kafka engine table
+    integration: CLICKHOUSE
+    type: MATERIALIZED_VIEW
+    code: infra/clickhouse/initdb/01-wallet.sql
+    description: >-
+      Kafka engine table and its materialized views: valid rows to wallet.transactions,
+      rows that break the topic's contract to wallet.transactions_errors.
+    inputs:
+      kafka: [wallet.analytics.transactions]
+    outputs:
+      clickhouse: [wallet.transactions, wallet.transactions_errors]
+
+  - name: clickhouse.wallet.fraud_alerts_queue
+    integration: CLICKHOUSE
+    type: MATERIALIZED_VIEW
+    code: infra/clickhouse/initdb/03-fraud-alerts.sql
+    description: Kafka engine table and its materialized views for the fraud alerts.
+    inputs:
+      kafka: [wallet.fraud.alerts]
+    outputs:
+      clickhouse: [wallet.fraud_alerts, wallet.transactions_errors]

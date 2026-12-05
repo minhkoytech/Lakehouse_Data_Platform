@@ -1,0 +1,9 @@
+# Prometheus JMX exporter (Java agent) for the Kafka Connect worker: http://debezium:9404/metrics
+# Only the MBeans the dashboards and alerts use; Kafka's client MBeans alone run to thousands
+# of series.
+includeObjectNames:
+  - "debezium.postgres:*"
+  - "kafka.connect:type=connect-worker-metrics,*"
+  - "kafka.connect:type=connector-task-metrics,*"
+  - "kafka.connect:type=source-task-metrics,*"
+  - "kafka.connect:type=task-error-metrics,*"

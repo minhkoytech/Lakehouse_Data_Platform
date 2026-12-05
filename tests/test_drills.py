@@ -100,3 +100,38 @@ def test_drill_table_shows_timeouts_and_mismatches() -> None:
     row = drill_table([result]).splitlines()[-1]
     assert "1 lost, resubmitted from checkpoints" in row
     assert "Connect worker restarted by its liveness probe" in row
+
+
+def test_alert_drill_records_new_alerts_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wallet.drills import alert_drills
+
+    polls = iter(
+        [
+            {"Old": {"severity": "ticket", "inhibited_by": False}},
+            {
+                "Old": {"severity": "ticket", "inhibited_by": False},
+                "WalletSinkLagging{sink=clickhouse}": {"severity": "page", "inhibited_by": True},
+            },
+            {},
+        ]
+    )
+    monkeypatch.setattr(alert_drills, "active_alerts", lambda: next(polls))
+    seen: dict = {}
+    start = alert_drills.time.monotonic()
+    assert alert_drills.record(seen, {"Old"}, start, "failure") == set()
+    active = alert_drills.record(seen, {"Old"}, start, "failure")
+    assert active == {"WalletSinkLagging{sink=clickhouse}"}
+    assert alert_drills.record(seen, {"Old"}, start, "recovery") == set()
+    assert list(seen) == ["WalletSinkLagging{sink=clickhouse}"]
+    assert seen["WalletSinkLagging{sink=clickhouse}"]["inhibited_by"] is True
+    assert seen["WalletSinkLagging{sink=clickhouse}"]["phase"] == "failure"
+
+
+def test_alert_key_tells_page_and_ticket_apart() -> None:
+    from wallet.drills.alert_drills import alert_key, alert_name
+
+    burn = {"alertname": "WalletLatencySloBurn", "pipeline": "wallet"}
+    assert alert_key(burn | {"severity": "page"}) != alert_key(burn | {"severity": "ticket"})
+    lag = {"alertname": "WalletSinkLagging", "sink": "iceberg", "severity": "page"}
+    assert alert_key(lag) == "WalletSinkLagging{sink=iceberg} (page)"
+    assert alert_name(alert_key(lag)) == "WalletSinkLagging"

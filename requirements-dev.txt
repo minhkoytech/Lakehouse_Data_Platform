@@ -5,3 +5,8 @@ ruff==0.17.6
 pytest>=8
 # benchmarks/run_benchmarks.py (same version as the Airflow 3.3.2 constraints)
 trino==0.339.0
+# tests/test_data_exporter.py (same version as observability/requirements.txt)
+prometheus-client==0.26.0
+# tests/test_lineage.py (same versions as lineage/requirements.txt)
+openlineage-python==1.53.0
+PyYAML==6.0.3

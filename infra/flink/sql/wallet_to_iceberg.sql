@@ -27,6 +27,10 @@ CREATE DATABASE IF NOT EXISTS lake.wallet;
 -- ---------------------------------------------------------------- Iceberg targets
 -- format-version 2 + primary key + write.upsert.enabled: every insert or update of a key
 -- replaces the previous row (equality delete + insert); a delete removes it.
+-- Every commit writes a new metadata.json; keep the last 20 and delete older ones on commit,
+-- or a table gains 2,880 of them a day. (Tables created before this setting got it with
+-- Trino: ALTER TABLE ... SET PROPERTIES delete_after_commit_enabled = true,
+-- max_previous_versions = 20.)
 
 CREATE TABLE IF NOT EXISTS lake.wallet.users (
     user_id      BIGINT NOT NULL,
@@ -36,7 +40,11 @@ CREATE TABLE IF NOT EXISTS lake.wallet.users (
     created_at   TIMESTAMP_LTZ(6),
     updated_at   TIMESTAMP_LTZ(6),
     PRIMARY KEY (user_id) NOT ENFORCED
-) WITH ('format-version' = '2', 'write.upsert.enabled' = 'true');
+) WITH (
+    'format-version' = '2', 'write.upsert.enabled' = 'true',
+    'write.metadata.delete-after-commit.enabled' = 'true',
+    'write.metadata.previous-versions-max' = '20'
+);
 
 CREATE TABLE IF NOT EXISTS lake.wallet.wallets (
     wallet_id    BIGINT NOT NULL,
@@ -47,7 +55,11 @@ CREATE TABLE IF NOT EXISTS lake.wallet.wallets (
     created_at   TIMESTAMP_LTZ(6),
     updated_at   TIMESTAMP_LTZ(6),
     PRIMARY KEY (wallet_id) NOT ENFORCED
-) WITH ('format-version' = '2', 'write.upsert.enabled' = 'true');
+) WITH (
+    'format-version' = '2', 'write.upsert.enabled' = 'true',
+    'write.metadata.delete-after-commit.enabled' = 'true',
+    'write.metadata.previous-versions-max' = '20'
+);
 
 CREATE TABLE IF NOT EXISTS lake.wallet.merchants (
     merchant_id  BIGINT NOT NULL,
@@ -55,7 +67,11 @@ CREATE TABLE IF NOT EXISTS lake.wallet.merchants (
     category     STRING,
     created_at   TIMESTAMP_LTZ(6),
     PRIMARY KEY (merchant_id) NOT ENFORCED
-) WITH ('format-version' = '2', 'write.upsert.enabled' = 'true');
+) WITH (
+    'format-version' = '2', 'write.upsert.enabled' = 'true',
+    'write.metadata.delete-after-commit.enabled' = 'true',
+    'write.metadata.previous-versions-max' = '20'
+);
 
 CREATE TABLE IF NOT EXISTS lake.wallet.transactions (
     txn_id          STRING NOT NULL,
@@ -72,7 +88,11 @@ CREATE TABLE IF NOT EXISTS lake.wallet.transactions (
     created_at      TIMESTAMP_LTZ(6),
     updated_at      TIMESTAMP_LTZ(6),
     PRIMARY KEY (txn_id) NOT ENFORCED
-) WITH ('format-version' = '2', 'write.upsert.enabled' = 'true');
+) WITH (
+    'format-version' = '2', 'write.upsert.enabled' = 'true',
+    'write.metadata.delete-after-commit.enabled' = 'true',
+    'write.metadata.previous-versions-max' = '20'
+);
 
 CREATE TABLE IF NOT EXISTS lake.wallet.ledger_entries (
     entry_id     BIGINT NOT NULL,
@@ -82,7 +102,11 @@ CREATE TABLE IF NOT EXISTS lake.wallet.ledger_entries (
     amount       DECIMAL(18, 0),
     created_at   TIMESTAMP_LTZ(6),
     PRIMARY KEY (entry_id) NOT ENFORCED
-) WITH ('format-version' = '2', 'write.upsert.enabled' = 'true');
+) WITH (
+    'format-version' = '2', 'write.upsert.enabled' = 'true',
+    'write.metadata.delete-after-commit.enabled' = 'true',
+    'write.metadata.previous-versions-max' = '20'
+);
 
 -- ---------------------------------------------------------------- Kafka sources
 -- One table per Debezium topic. TIMESTAMPTZ columns arrive as ISO-8601 strings

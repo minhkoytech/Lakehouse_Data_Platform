@@ -1,0 +1,325 @@
+# promtool test rules infra/prometheus/tests/*.yml   (run in CI, see .github/workflows/ci.yml)
+#
+# Each case replays the metrics of one failure and checks which alerts fire, and when.
+# Series values: 'a+bxn' starts at a and adds b at each of n steps of `interval`.
+
+rule_files:
+  - ../rules/wallet.yml
+
+evaluation_interval: 30s
+
+tests:
+  # The failure the drills found: Postgres keeps committing, Debezium reads nothing.
+  - name: cdc stall pages after the liveness probe had its chance
+    interval: 30s
+    input_series:
+      - series: 'data_latest_event_timestamp_seconds{dataset="wallet.transactions",store="postgres",job="data"}'
+        values: "0+30x20" # a new commit every scrape: traffic flows
+      - series: 'debezium_postgres_connector_metrics_MilliSecondsSinceLastEvent{context="streaming",server="wallet",job="debezium"}'
+        values: "0+30000x20" # nothing read since t=0
+    alert_rule_test:
+      - eval_time: 4m # over 120 s since 2.5 min, `for: 3m` not reached yet
+        alertname: WalletCdcStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: WalletCdcStalled
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              pipeline: wallet
+              context: streaming
+              server: wallet
+              job: debezium
+            exp_annotations:
+              summary: Debezium has read no change for 6m 0s while Postgres commits
+              description: >-
+                CDC is stalled although the connector may report RUNNING. The replication
+                slot is holding WAL on the source database meanwhile.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#walletcdcstalled
+
+  - name: no traffic is not a stall
+    interval: 30s
+    input_series:
+      - series: 'data_latest_event_timestamp_seconds{dataset="wallet.transactions",store="postgres",job="data"}'
+        values: "0x20" # newest commit stays at t=0
+      - series: 'debezium_postgres_connector_metrics_MilliSecondsSinceLastEvent{context="streaming",server="wallet",job="debezium"}'
+        values: "0+30000x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: WalletCdcStalled
+        exp_alerts: []
+
+  - name: clickhouse lag over a minute pages, iceberg's 40 s commit lag does not
+    interval: 30s
+    input_series:
+      - series: 'data_latest_event_timestamp_seconds{dataset="wallet.transactions",store="postgres",job="data"}'
+        values: "1000+30x20"
+      - series: 'data_latest_event_timestamp_seconds{dataset="wallet.transactions",store="clickhouse",job="data"}'
+        values: "1000x20" # stuck at 1000 while the source moves on
+      - series: 'data_latest_event_timestamp_seconds{dataset="wallet.transactions",store="iceberg",job="data"}'
+        values: "960+30x20" # 40 s behind, steadily
+    alert_rule_test:
+      - eval_time: 3m # lag 90 s since t=1.5m: pending
+        alertname: WalletSinkLagging
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: WalletSinkLagging
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              pipeline: wallet
+              sink: clickhouse
+              dataset: wallet.transactions
+              store: clickhouse
+              job: data
+            exp_annotations:
+              summary: ClickHouse is 4m 0s behind Postgres
+              description: >-
+                The real-time dashboard and fraud analytics show stale data. Normal lag is
+                about 2 s. Check the CDC chain from Debezium to ClickHouse on the platform
+                dashboard.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#walletsinklagging
+    promql_expr_test:
+      - expr: wallet:sink_lag_seconds
+        eval_time: 1m
+        exp_samples:
+          - labels: 'wallet:sink_lag_seconds{dataset="wallet.transactions",store="clickhouse",job="data"}'
+            value: 60
+          - labels: 'wallet:sink_lag_seconds{dataset="wallet.transactions",store="iceberg",job="data"}'
+            value: 40
+
+  - name: a fast latency burn pages, a short spike does not
+    interval: 1m
+    input_series:
+      # 20% of transactions slow, for 70 minutes.
+      - series: 'wallet_e2e_transactions{job="data"}'
+        values: "6000x70"
+      - series: 'wallet_e2e_slow_transactions{job="data"}'
+        values: "1200x70"
+      # A second exporter instance with a 10-minute spike only.
+      - series: 'wallet_e2e_transactions{job="data2"}'
+        values: "6000x70"
+      - series: 'wallet_e2e_slow_transactions{job="data2"}'
+        values: "0x55 1200x10 0x4"
+    alert_rule_test:
+      - eval_time: 70m # the 6 h window has only 70 minutes of data: the slow burn fires too
+        alertname: WalletLatencySloBurn
+        exp_alerts:
+          - exp_labels: { severity: page, pipeline: wallet, job: data }
+            exp_annotations:
+              summary: 20% of transactions take over 5 s to reach ClickHouse
+              description: >-
+                The latency SLO (99% within 5 s) is burning its 30-day error budget 14 times
+                too fast. Look for back pressure in Flink and for consumer lag on the
+                dashboard.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#walletlatencysloburn
+          - exp_labels: { severity: ticket, pipeline: wallet, job: data }
+            exp_annotations:
+              summary: 20% of transactions take over 5 s to reach ClickHouse (slow burn)
+              description: The latency SLO is burning its budget 6 times too fast over 6 hours.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#walletlatencysloburn
+
+  - name: replication slot close to invalidation pages
+    interval: 1m
+    input_series:
+      - series: 'pg_replication_slots_safe_wal_size_bytes{slot_name="wallet_cdc",slot_type="logical",job="wallet-db"}'
+        values: "4000000000-500000000x8" # 4 GB of headroom, shrinking 0.5 GB a minute
+    alert_rule_test:
+      - eval_time: 5m # 1.5 GB left
+        alertname: ReplicationSlotNearInvalidation
+        exp_alerts: []
+      - eval_time: 8m # 0 left since 6 min, `for: 1m`
+        alertname: ReplicationSlotNearInvalidation
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              pipeline: wallet
+              slot_name: wallet_cdc
+              slot_type: logical
+              job: wallet-db
+            exp_annotations:
+              summary: Slot wallet_cdc can hold only 0B more WAL
+              description: >-
+                When it runs out, Postgres invalidates the slot and CDC must be
+                re-bootstrapped from a new snapshot.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#replicationslotnearinvalidation
+
+  - name: a crash-looping flink job pages
+    interval: 1m
+    input_series:
+      - series: 'flink_jobmanager_job_numRestarts{job_name="wallet_fraud_alerts",job_id="a",job="flink"}'
+        values: "0 0 1 2 3 4 5 6"
+      - series: 'flink_jobmanager_job_numRestarts{job_name="wallet_analytics_feed",job_id="b",job="flink"}'
+        values: "0 0 0 1 1 1 1 1" # one restart, recovered
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FlinkJobRestarting
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              pipeline: wallet
+              job_name: wallet_fraud_alerts
+              job_id: a
+              job: flink
+            exp_annotations:
+              summary: Flink job wallet_fraud_alerts restarted 6 times in 10 minutes
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#flinkjobrestarting
+
+  - name: a lost flink job pages only after the watcher had time to resubmit it
+    interval: 1m
+    input_series:
+      - series: 'flink_jobmanager_numRunningJobs{job="flink",component="jobmanager"}'
+        values: "3 2 3 3 3 2 2 2 2 2"
+    alert_rule_test:
+      - eval_time: 3m # 1-minute gap, resubmitted
+        alertname: FlinkJobNotRunning
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: FlinkJobNotRunning
+        exp_alerts:
+          - exp_labels: { severity: page, pipeline: wallet, job: flink, component: jobmanager }
+            exp_annotations:
+              summary: Fewer than the 3 wallet Flink jobs are running
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#flinkjobnotrunning
+
+  - name: a dead connect worker pages
+    interval: 1m
+    input_series:
+      - series: 'up{job="debezium",instance="debezium:9404"}'
+        values: "1 1 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: DebeziumConnectorDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              pipeline: wallet
+              job: debezium
+              instance: debezium:9404
+              connector: wallet-cdc
+            exp_annotations:
+              summary: The wallet-cdc connector has no running task
+              description: No change leaves Postgres. Check the Kafka Connect worker and the task's state.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#debeziumconnectordown
+
+  - name: a component that is down pages once its grace period is over
+    interval: 1m
+    input_series:
+      - series: 'up{job="redpanda",instance="redpanda:9644"}'
+        values: "1 1 0x10"
+      - series: 'up{job="clickhouse",instance="clickhouse:9363"}'
+        values: "1 1 0x10"
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: RedpandaDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: RedpandaDown
+        exp_alerts:
+          - exp_labels: { severity: page, pipeline: wallet, job: redpanda, instance: "redpanda:9644" }
+            exp_annotations:
+              summary: The Kafka broker (Redpanda) is unreachable
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#redpandadown
+      - eval_time: 3m
+        alertname: ClickHouseDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ClickHouseDown
+        exp_alerts:
+          - exp_labels: { severity: page, pipeline: wallet, job: clickhouse, instance: "clickhouse:9363" }
+            exp_annotations:
+              summary: ClickHouse is unreachable
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#clickhousedown
+
+  - name: a store the exporter cannot read pages; other probes only open a ticket elsewhere
+    interval: 1m
+    input_series:
+      - series: 'data_probe_success{probe="clickhouse",job="data"}'
+        values: "1 0x10"
+      - series: 'data_probe_success{probe="latency",job="data"}'
+        values: "1 0x10"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: WalletSinkUnreadable
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: WalletSinkUnreadable
+        exp_alerts:
+          - exp_labels: { severity: page, pipeline: wallet, probe: clickhouse, job: data }
+            exp_annotations:
+              summary: The data exporter cannot query clickhouse
+              description: >-
+                Its freshness is unknown, and readers of that store are probably failing too.
+                Lag alerts cannot fire for it while this lasts.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#walletsinkunreadable
+
+  - name: replication slot without a consumer, then holding too much WAL, opens tickets
+    interval: 1m
+    input_series:
+      - series: 'pg_replication_slots_active{slot_name="wallet_cdc"}'
+        values: "1x5 0x20"
+      - series: 'pg_replication_slots_pg_wal_lsn_diff{slot_name="wallet_cdc"}'
+        values: "104857600x5 629145600x20" # 100 MiB, then 600 MiB
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ReplicationSlotInactive
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ReplicationSlotInactive
+        exp_alerts:
+          - exp_labels: { severity: ticket, pipeline: wallet, slot_name: wallet_cdc }
+            exp_annotations:
+              summary: No consumer is attached to slot wallet_cdc
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#replicationslotinactive
+      - eval_time: 14m
+        alertname: ReplicationSlotLagHigh
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: ReplicationSlotLagHigh
+        exp_alerts:
+          - exp_labels: { severity: ticket, pipeline: wallet, slot_name: wallet_cdc }
+            exp_annotations:
+              summary: Slot wallet_cdc holds 600MiB of unconfirmed WAL
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#replicationslotlaghigh
+
+  - name: fraud job far behind pages; failed checkpoints and rejected messages open tickets
+    interval: 1m
+    input_series:
+      - series: 'redpanda_kafka_consumer_group_lag_sum{redpanda_group="flink-wallet-fraud"}'
+        values: "100x5 25000x20"
+      - series: 'flink_jobmanager_job_numberOfFailedCheckpoints{job_name="wallet-fraud-alerts"}'
+        values: "0x20 2x20"
+      - series: 'wallet_feed_rejected_messages_total{topic="wallet.analytics.transactions",job="data"}'
+        values: "0x20 3x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FraudDetectionLagging
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: FraudDetectionLagging
+        exp_alerts:
+          - exp_labels: { severity: page, pipeline: wallet, redpanda_group: flink-wallet-fraud }
+            exp_annotations:
+              summary: The fraud rules are 25k transactions behind
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#frauddetectionlagging
+      - eval_time: 20m
+        alertname: FlinkCheckpointsFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: FlinkCheckpointsFailing
+        exp_alerts:
+          - exp_labels: { severity: ticket, pipeline: wallet, job_name: wallet-fraud-alerts }
+            exp_annotations:
+              summary: Flink job wallet-fraud-alerts failed 2 checkpoints in 15 minutes
+              description: No checkpoint means no Iceberg commit and a longer replay after a failure.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#flinkcheckpointsfailing
+      - eval_time: 30m
+        alertname: WalletFeedRejectingMessages
+        exp_alerts:
+          - exp_labels: { severity: ticket, pipeline: wallet, topic: wallet.analytics.transactions, job: data }
+            exp_annotations:
+              summary: ClickHouse rejected 3 messages from wallet.analytics.transactions
+              description: >-
+                The producer broke the topic's contract. The messages are kept in
+                wallet.transactions_errors, and are missing from the dashboards until replayed.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#walletfeedrejectingmessages

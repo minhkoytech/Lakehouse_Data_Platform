@@ -28,7 +28,58 @@ jobs:
       - name: Validate docker-compose.yml
         run: |
           cp .env.example .env
-          docker compose config --quiet
+          docker compose --profile batch --profile stream --profile obs --profile lineage config --quiet
+
+  # Same images as docker-compose.yml. The rule tests replay failures (a CDC stall, a crash
+  # loop, a burning latency SLO) and check which alerts fire, and when.
+  alerting:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prometheus config, rules and rule unit tests
+        run: |
+          docker run --rm -v "$PWD/infra/prometheus:/etc/prometheus:ro" --entrypoint sh \
+            prom/prometheus:v3.16.0 -c \
+            'promtool check config /etc/prometheus/prometheus.yml && promtool test rules /etc/prometheus/tests/*.yml'
+      - name: Alertmanager config
+        run: |
+          docker run --rm -v "$PWD/infra/alertmanager:/etc/alertmanager:ro" --entrypoint amtool \
+            prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
+
+  # Data contracts (contracts/README.md). The job runs in a container, so the contract's own
+  # server address, wallet-db:5432, reaches the service below.
+  contracts:
+    runs-on: ubuntu-latest
+    container: python:3.12.12
+    services:
+      wallet-db:
+        image: postgres:16.16-alpine
+        env:
+          POSTGRES_USER: wallet
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: wallet
+        options: >-
+          --health-cmd "pg_isready -U wallet" --health-interval 5s --health-timeout 5s
+          --health-retries 10
+    env:
+      DATACONTRACT_POSTGRES_USERNAME: wallet
+      DATACONTRACT_POSTGRES_PASSWORD: ci
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the base commit's contracts, for the breaking-change check
+      - run: pip install "datacontract-cli[postgres]==1.2.12"
+      - name: Contracts are valid ODCS
+        run: for f in contracts/*.odcs.yaml; do datacontract lint "$f" || exit 1; done
+      - name: A breaking change needs a new major version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python contracts/check_compatibility.py \
+            "${{ github.event.pull_request.base.sha || github.event.before }}"
+      - name: The schema in wallet/initdb keeps the transactions contract
+        run: |
+          python -c "import psycopg; psycopg.connect('host=wallet-db user=wallet password=ci dbname=wallet', autocommit=True).execute(open('wallet/initdb/00-schema.sql').read())"
+          datacontract ci contracts/wallet_transactions.odcs.yaml --server source
 
   dbt-parse:
     runs-on: ubuntu-latest
@@ -51,8 +102,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+      # The OpenLineage provider (in the official image) brings the client the DAGs import.
       - name: Install Airflow with the official constraints
         run: |
-          pip install "apache-airflow==${AIRFLOW_VERSION}" pytest \
+          pip install "apache-airflow==${AIRFLOW_VERSION}" apache-airflow-providers-openlineage \
+            pytest prometheus-client \
             --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-${PYTHON_VERSION}.txt"
       - run: pytest

@@ -1,0 +1,61 @@
+# Prometheus for the whole platform (profile obs). Targets of a profile that is not running
+# show as down; the TargetDown alert only fires for a target that was up in the last 6 hours.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  # ---------------------------------------------------------------- stream: components
+  - job_name: wallet-db
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: redpanda
+    metrics_path: /public_metrics
+    static_configs:
+      - targets: ["redpanda:9644"]
+
+  - job_name: debezium
+    static_configs:
+      - targets: ["debezium:9404"]
+
+  - job_name: flink
+    static_configs:
+      - targets: ["flink-jobmanager:9249"]
+        labels: { component: jobmanager }
+      - targets: ["flink-taskmanager:9249"]
+        labels: { component: taskmanager }
+
+  - job_name: clickhouse
+    static_configs:
+      - targets: ["clickhouse:9363"]
+    # About 10,000 series by default; keep what the dashboard and alerts read.
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: "ClickHouse(ProfileEvents_(Kafka.*|InsertedRows|Query|FailedQuery)|Metrics_(Kafka.*|Query)|AsyncMetrics_(MemoryResident|MaxPartCountForPartition|TotalPartsOfMergeTreeTables|Uptime))"
+        action: keep
+
+  # ---------------------------------------------------------------- data: freshness, latency, tables
+  # The data exporter (observability/exporter.py) queries the stores themselves, so a scrape
+  # takes a few seconds.
+  - job_name: data
+    scrape_interval: 30s
+    scrape_timeout: 25s
+    static_configs:
+      - targets: ["data-exporter:9500"]

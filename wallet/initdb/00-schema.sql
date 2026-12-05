@@ -40,6 +40,9 @@ CREATE TABLE transactions (
     amount          NUMERIC(18, 0) NOT NULL CHECK (amount > 0),
     status          VARCHAR(10) NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
     failure_reason  VARCHAR(50),
+    -- Added under traffic by the schema evolution drill, then read by the Flink jobs and
+    -- ClickHouse; declared here so a new database matches contracts/wallet_transactions.
+    channel         VARCHAR(10),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );

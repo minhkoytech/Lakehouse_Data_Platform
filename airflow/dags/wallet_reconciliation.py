@@ -5,6 +5,8 @@ pipeline (Iceberg commits every 30 s) time to catch up before the run is marked 
 The report is in lake.wallet_ops.daily_reconciliation.
 
 To check another day, or today so far, trigger the DAG with the config {"day": "YYYY-MM-DD"}.
+
+Lineage: the task's inlets are the three copies it compares, its outlet the report.
 """
 
 from __future__ import annotations
@@ -13,6 +15,17 @@ from datetime import UTC, date, datetime, timedelta
 
 from airflow.sdk import Param, dag, task
 from airflow.timetables.interval import CronDataIntervalTimetable
+
+from jobs.lineage import clickhouse, lake, wallet_db
+
+COMPARED = [
+    wallet_db("transactions"),
+    wallet_db("ledger_entries"),
+    lake("wallet.transactions"),
+    lake("wallet.ledger_entries"),
+    clickhouse("wallet.transactions"),
+]
+REPORT = lake("wallet_ops.daily_reconciliation")
 
 
 @dag(
@@ -35,7 +48,7 @@ from airflow.timetables.interval import CronDataIntervalTimetable
     doc_md=__doc__,
 )
 def wallet_reconciliation():
-    @task
+    @task(inlets=COMPARED, outlets=[REPORT])
     def reconcile(data_interval_start=None, params=None) -> dict:
         from jobs.reconciliation import run_reconciliation
 

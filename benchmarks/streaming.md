@@ -104,14 +104,20 @@ retained checkpoint. Getting that right took three more fixes:
   `SharedBufferAccessor.materializeMatch` on each of its 16 restarts, so no fraud alert came
   out while everything else had recovered. That checkpoint came from a run that had itself
   resumed from a 2-day-old checkpoint and replayed two days of the feed. Resumes from fresh
-  checkpoints worked, also after a TaskManager kill.
+  checkpoints worked in the drills, also after a TaskManager kill; but on 2026-12-05 a
+  resume from a checkpoint taken minutes earlier (chk-605) crash-looped too, with an
+  `IllegalStateException` in `NFA.extractCurrentMatches` before the same
+  `NullPointerException`. So the age of the checkpoint is not the cause; the root cause
+  in Flink's CEP state is still open.
 
   The watcher now treats a resumed job that restarts 10 times without completing a
   checkpoint as stuck. It cancels the job, moves that checkpoint to `_quarantine/` and starts
   the job from its committed Kafka offsets. Tested with the bad checkpoint: it was
-  quarantined after 10 restarts, and the job ran again. Fraud alerts are idempotent, so
-  starting from the committed offsets duplicates nothing; it can only miss patterns that
-  were half-matched at the time of the checkpoint.
+  quarantined after 10 restarts, and the job ran again; the chk-605 loop ended the same
+  way. Fraud alerts are idempotent, so starting from the committed offsets duplicates
+  nothing; it can only miss patterns that were half-matched at the time of the checkpoint.
+  The guard covers resumes the watcher made; a job that loops after restarting in place
+  pages through the `FlinkJobRestarting` alert (`docs/observability.md`).
 - **The watcher could not be stopped.** Bash as PID 1 ignores SIGTERM unless it traps it,
   so `docker compose stop` waited 10 s and killed it (exit 137). It now traps the signal.
 

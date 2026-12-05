@@ -1,0 +1,6 @@
+# Cluster properties Redpanda applies when the cluster is first created (an existing cluster
+# ignores this file: set them with `rpk cluster config set`).
+#
+# Consumer lag per group on /public_metrics (redpanda_kafka_consumer_group_lag_max and _sum),
+# so Prometheus can alert on a consumer falling behind without polling `rpk group describe`.
+enable_consumer_group_metrics: ["group", "partition", "consumer_lag"]

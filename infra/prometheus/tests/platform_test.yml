@@ -1,0 +1,155 @@
+# promtool test rules infra/prometheus/tests/*.yml   (run in CI)
+
+rule_files:
+  - ../rules/platform.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: gold stale with fresh bronze means the dbt build is broken
+    interval: 1m
+    input_series:
+      # At t = 10 h: bronze committed 1 h ago, gold 6 h ago.
+      - series: 'iceberg_table_last_commit_timestamp_seconds{namespace="bronze",table="gh_events",job="data"}'
+        values: "32400x40"
+      - series: 'iceberg_table_last_commit_timestamp_seconds{namespace="gold",table="gold_repo_daily_activity",job="data"}'
+        values: "14400x40"
+    alert_rule_test:
+      - eval_time: 10h
+        alertname: GhArchiveGoldStale
+        exp_alerts: []
+      - eval_time: 10h
+        alertname: GhArchiveBronzeStale
+        exp_alerts: []
+
+  - name: target down fires only for a target that was up before
+    interval: 1m
+    input_series:
+      - series: 'up{job="data",instance="data-exporter:9500"}'
+        values: "1 1 1 0 0 0 0 0 0 0"
+      - series: 'up{job="alertmanager",instance="alertmanager:9093"}'
+        values: "0 0 0 0 0 0 0 0 0 0" # never came up: a profile that is not running
+      - series: 'up{job="redpanda",instance="redpanda:9644"}'
+        values: "1 1 1 0 0 0 0 0 0 0" # has its own alert
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              pipeline: platform
+              job: data
+              instance: data-exporter:9500
+            exp_annotations:
+              summary: Prometheus cannot scrape data (data-exporter:9500)
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#targetdown
+
+  - name: streaming tables that skip compaction
+    interval: 5m # samples further apart than Prometheus' 5-minute lookback would vanish
+    input_series:
+      - series: 'iceberg_table_delete_files{namespace="wallet",table="transactions",job="data"}'
+        values: "5000+250x12"
+    alert_rule_test:
+      - eval_time: 30m # over 6,000 since 25 min: `for: 30m` not over
+        alertname: IcebergCompactionOverdue
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: IcebergCompactionOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              pipeline: lakehouse
+              namespace: wallet
+              table: transactions
+              job: data
+            exp_annotations:
+              summary: wallet.transactions has 8k delete files
+              description: >-
+                Every read merges them; the lakehouse_maintenance DAG compacts the table
+                nightly.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#icebergcompactionoverdue
+
+  - name: a failed contract check opens a ticket, an untested contract too
+    interval: 5m
+    input_series:
+      - series: 'data_contract_checks{contract="wallet-transactions",server="source",result="passed",job="data"}'
+        values: "41x60"
+      - series: 'data_contract_checks{contract="wallet-transactions",server="lake",result="failed",job="data"}'
+        values: "0x20 2x20" # a check starts failing at 100 min
+      - series: 'data_contract_last_run_timestamp_seconds{contract="wallet-transactions",server="lake",job="data"}'
+        values: "0+300x20 6000x40" # tested every 5 minutes until 100 min, then never again
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: DataContractViolated
+        exp_alerts: []
+      - eval_time: 105m
+        alertname: DataContractViolated
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              pipeline: contracts
+              contract: wallet-transactions
+              server: lake
+              result: failed
+              job: data
+            exp_annotations:
+              summary: 2 checks of contract wallet-transactions fail on lake
+              description: >-
+                The data no longer keeps a promise its consumers rely on. The failed checks
+                and their reasons are in lake.platform.data_contract_checks.
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#datacontractviolated
+      - eval_time: 4h # last run at 100 min (6000 s): 2 h 20 min ago
+        alertname: DataContractNotTested
+        exp_alerts: []
+      - eval_time: 300m # 3 h 20 min after the last run, past `for: 15m`
+        alertname: DataContractNotTested
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              pipeline: contracts
+              contract: wallet-transactions
+              server: lake
+              job: data
+            exp_annotations:
+              summary: Contract wallet-transactions was last tested on lake 3h 20m 0s ago
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#datacontractnottested
+
+  - name: a streaming table at its normal peak is fine, one whose expiry stopped is not
+    interval: 1m
+    input_series:
+      - series: 'iceberg_table_snapshots{namespace="wallet",table="transactions",job="data"}'
+        values: "840x60"
+      - series: 'iceberg_table_snapshots{namespace="wallet",table="ledger_entries",job="data"}'
+        values: "2500x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: IcebergTooManySnapshots
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              pipeline: lakehouse
+              namespace: wallet
+              table: ledger_entries
+              job: data
+            exp_annotations:
+              summary: "wallet.ledger_entries keeps 2.5k snapshots"
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#icebergtoomanysnapshots
+
+  - name: a failing probe other than the sink probes opens a ticket after 10 minutes
+    interval: 1m
+    input_series:
+      - series: 'data_probe_success{probe="latency",job="data"}'
+        values: "1 0x15"
+      - series: 'data_probe_success{probe="clickhouse",job="data"}'
+        values: "1 0x15" # WalletSinkUnreadable's (wallet.yml)
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DataProbeFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: DataProbeFailing
+        exp_alerts:
+          - exp_labels: { severity: ticket, pipeline: platform, probe: latency, job: data }
+            exp_annotations:
+              summary: The data exporter's latency probe keeps failing
+              runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#dataprobefailing

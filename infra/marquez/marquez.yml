@@ -1,0 +1,32 @@
+# Marquez API (profile lineage): stores OpenLineage events and serves the lineage graph.
+# Based on marquez.dev.yml in the image, with two changes: the database password comes
+# from the environment, and search is off (Marquez search needs OpenSearch, about 1 GB of
+# RAM more; the web UI still finds jobs and datasets by browsing namespaces).
+
+server:
+  applicationConnectors:
+    - type: http
+      port: 5000
+      httpCompliance: RFC7230_LEGACY
+  adminConnectors:
+    - type: http
+      port: 5001
+
+db:
+  driverClass: org.postgresql.Driver
+  url: jdbc:postgresql://marquez-db:5432/marquez
+  user: marquez
+  password: ${MARQUEZ_DB_PASSWORD}
+
+migrateOnStartup: true
+
+graphql:
+  enabled: true
+
+logging:
+  level: INFO
+  appenders:
+    - type: console
+
+search:
+  enabled: false

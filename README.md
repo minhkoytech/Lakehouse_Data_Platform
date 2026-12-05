@@ -9,8 +9,11 @@ storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Co
 > end** (Postgres to Debezium to Kafka to Flink, into Iceberg and into ClickHouse with a live
 > Grafana dashboard, real-time fraud rules and a daily reconciliation). Nothing was lost or
 > duplicated in six failure drills, and p95 latency stayed under 2 s up to 1,367 operations
-> per second ([streaming benchmarks](benchmarks/streaming.md)). **Next: observability,
-> lineage and data contracts.**
+> per second ([streaming benchmarks](benchmarks/streaming.md)). **Observability, lineage
+> and data contracts in place**: SLIs measured on the data, burn-rate alerts with runbooks
+> and timed alerting drills, one OpenLineage graph across batch and streaming, and data
+> contracts tested in CI and hourly ([docs/observability.md](docs/observability.md)).
+> **Next: Kubernetes.**
 
 ## Architecture
 
@@ -45,7 +48,11 @@ flowchart LR
 | `wallet-generator` | Synthetic wallet traffic, 20 operations per second by default | |
 | `flink-*` | Flink 1.20 session cluster: CDC to Iceberg, analytics feed and fraud rules jobs | UI http://localhost:8082 |
 | `clickhouse` | Real-time analytics store, reads the feed topic with its Kafka engine | HTTP http://localhost:8123, native `localhost:9004` |
-| `grafana` | Real-time payments dashboard (anonymous read-only; admin login in `.env`) | http://localhost:3000 |
+| `grafana` | Real-time payments and platform health dashboards (anonymous read-only; admin login in `.env`) | http://localhost:3000 |
+| `prometheus`, `alertmanager` | Metrics, SLO and component alerts, routing and inhibition (profile `obs`) | http://localhost:9090, http://localhost:9093 |
+| `postgres-exporter`, `data-exporter` | Replication slot metrics; data freshness, end-to-end latency, Iceberg tables, contract results | scraped by Prometheus |
+| `marquez`, `marquez-web` | OpenLineage backend and lineage graph UI (profile `lineage`) | API http://localhost:5000, UI http://localhost:3001 |
+| `lineage-init` | Sends the lineage of the streaming jobs, declared in `lineage/streaming.yml` | |
 
 Logins are in `.env`: the S3 keys for the RustFS console, and `AIRFLOW_ADMIN_USER` /
 `AIRFLOW_ADMIN_PASSWORD` for Airflow.
@@ -193,8 +200,11 @@ cd dbt && dbt build --profiles-dir .
 
 Hourly loads and dbt MERGEs leave small files, delete files and snapshots behind. The
 `lakehouse_maintenance` DAG runs every night at 03:00 UTC and, for each bronze, silver and gold
-table, runs Iceberg `optimize` (compaction), `expire_snapshots` and `remove_orphan_files`
-(7-day retention). The logic lives in `jobs/maintenance.py`.
+table, runs Iceberg `optimize` (compaction), `expire_snapshots` and `remove_orphan_files`.
+Batch tables keep 7 days of snapshots; the streaming tables `lake.wallet.*` keep 6 hours,
+expired every hour by `iceberg_snapshot_expiry`
+([why](docs/observability.md#iceberg-metadata-of-the-streaming-tables)). The logic lives in
+`jobs/maintenance.py`.
 
 One day of 2024 data (2024-11-29, 5,187,969 events, 2.96 GB of gzip) went through the whole
 pipeline in 20 minutes. Highlights from [benchmarks/README.md](benchmarks/README.md):
@@ -419,7 +429,7 @@ on update events without a "before" image.
 | Ledger invariants | 0 unbalanced transactions, 0 wallets whose balance differs from the ledger, in Postgres and in Iceberg |
 | Iceberg against Postgres, traffic paused for two checkpoints | 9 of 9 checks equal: 87,392 transactions (82,538 succeeded, 4,854 failed), 165,076 ledger lines, total balance 13,530,230,000 VND, total succeeded amount 42,690,176,000 VND, no duplicate keys |
 | Insert, update, delete of a merchant | Iceberg showed the row, then the new name (still 1 row), then 0 rows |
-| Schema evolution under traffic (`wallet/drills/schema_evolution.sql`) | `ADD COLUMN channel`: registry moved to version 2 under BACKWARD compatibility, connector kept running |
+| Schema evolution under traffic (`wallet/drills/schema_evolution.sql`) | `ADD COLUMN channel`: registry moved to version 2 under BACKWARD compatibility, connector kept running. `channel` is part of the base schema now, so the drill adds `device_type` |
 | `kill -9` of Kafka Connect for 60 s under traffic | No loss: 11,846 ledger rows in Postgres = 11,846 distinct keys in Kafka. 100 events were replayed (at-least-once). The replication slot held 2.4 MB of WAL meanwhile and caught up |
 | `kill -9` of the Flink TaskManager under traffic | Job restored from checkpoint 14; afterwards 9 of 9 checks still equal (93,745 transactions, 177,612 ledger lines, 0 duplicate keys) |
 | ClickHouse against Postgres, traffic paused | 4 of 4 equal: 122,080 completed transactions (116,847 succeeded, 5,233 failed), succeeded amount 60,039,166,000 VND; 0 parse errors |
@@ -451,6 +461,53 @@ Flink's web UI is at http://localhost:8082; the dashboard is at http://localhost
 reconciliation DAG needs Airflow as well, so run both profiles (`COMPOSE_PROFILES=batch,stream`)
 on a machine with enough memory.
 
+## Observability, lineage and data contracts
+
+Full write-up: [docs/observability.md](docs/observability.md). Runbooks:
+[docs/runbooks.md](docs/runbooks.md). Contracts: [contracts/README.md](contracts/README.md).
+
+```bash
+docker compose --profile stream --profile obs --profile lineage up -d
+```
+
+- **SLIs measured on the data.** Every component reported healthy through the CDC stall the
+  drills found, so a small exporter (`observability/exporter.py`) queries the stores
+  themselves: lag of each sink behind Postgres, latency from the Postgres commit to the
+  ClickHouse row, rejected messages, Iceberg table health, contract results. Component
+  metrics (Postgres replication slot, Redpanda, Debezium over JMX, Flink, ClickHouse) explain
+  the cause.
+- **SLOs and alerts.** Freshness under 60 s for ClickHouse and 5 minutes for Iceberg, 99% of
+  transactions within 5 s, with multi-window burn-rate alerts. Symptoms page, causes open
+  tickets, and Alertmanager inhibits the downstream symptom while its cause already pages.
+  23 alerts, each with promtool unit tests and a runbook section.
+- **Alerting drills** (`wallet/drills/alert_drills.py`) break one thing under traffic and time
+  how long until the right alert fires, and whether anything else pages:
+
+  | Drill, under traffic | Expected alert after | Pages | Also seen |
+  |---|---|---|---|
+  | Debezium frozen (`docker pause`) | 213 s | 1, `DebeziumConnectorDown` | sink lag, inhibited; inactive slot, ticket |
+  | ClickHouse stopped | 150 s | 1, `ClickHouseDown` | unreadable ClickHouse probe, inhibited |
+  | Bad row: failed transfer without a reason | 150 s | none, `DataContractViolated` is a ticket | on `source` and on `lake` |
+
+  They found a ClickHouse outage paging twice (now inhibited), a latency SLI that stopped
+  counting late transactions during an outage (now counted on arrival), and that drills
+  spend the error budget like incidents
+  ([details](docs/observability.md#alerting-drills-time-to-detect)).
+
+- **Lineage.** Airflow (OpenLineage provider) and dbt (`dbt-ol`) report every run to Marquez;
+  the streaming jobs, which have no runs, are declared in `lineage/streaming.yml` and tested
+  against their SQL and config. One graph runs from GH Archive files to gold tables, and from
+  the wallet database through Kafka and Flink to Iceberg, ClickHouse and the reconciliation.
+- **Data contracts** (ODCS v3.2, datacontract-cli) for the wallet transactions and the
+  analytics feed, checked in CI (schema, breaking changes need a major version), against the
+  Flink and ClickHouse DDL, and hourly against Postgres, Trino and ClickHouse. The first
+  contract found a column the pipeline reads that the repository's schema did not create.
+- **Found along the way:** the streaming Iceberg tables kept 3 to 30 times more metadata
+  than data, because every 30-second commit left a metadata.json listing every snapshot. They
+  now delete old metadata files and keep 6 hours of snapshots, expired hourly.
+
+![Platform health dashboard](docs/images/platform-health-dashboard.png)
+
 ## Profiles
 
 `COMPOSE_PROFILES` in `.env` decides which optional services start:
@@ -458,7 +515,11 @@ on a machine with enough memory.
 - Empty: only the core services (storage, catalog and Trino).
 - `batch`: core plus Spark and Airflow. This is the default.
 - `stream`: the e-wallet services (Postgres, Redpanda, Console, Debezium, generator, Flink,
-  ClickHouse, Grafana). Use `COMPOSE_PROFILES=batch,stream` to run everything.
+  ClickHouse, Grafana). Use `COMPOSE_PROFILES=batch,stream` to run both projects.
+- `obs`: Prometheus, Alertmanager, the exporters and Grafana, for metrics and alerts on the
+  others.
+- `lineage`: Marquez, its database and UI, and `lineage-init`. Airflow and dbt send their
+  lineage there whenever it runs; without it they log a warning and carry on.
 
 ## Design decisions
 
@@ -483,6 +544,12 @@ on a machine with enough memory.
   Spark at 6 GB each.
 - **Security basics.** All ports are bound to `127.0.0.1`, and secrets live in a git-ignored
   `.env`.
+- **Streaming lineage as code.** Flink and Debezium run continuously and have no runs for
+  OpenLineage to report, so their lineage is a YAML file, checked against the SQL and the
+  connector config by tests, instead of a plugin per engine.
+- **Contracts in ODCS, tested where the data lives.** The Open Data Contract Standard keeps
+  the contracts tool-neutral; datacontract-cli runs them in CI and against Postgres, Trino
+  and ClickHouse every hour.
 
 ## Repository layout
 
@@ -496,15 +563,24 @@ dbt/                 dbt project: silver and gold models, tests
 benchmarks/          batch query benchmarks; streaming failure drills and load test (streaming.md)
 wallet/              e-wallet schema, traffic generator with fraud scenarios, fraud evaluation,
                      Debezium connector config
-wallet/drills/       failure drills, the stepped load test (run from the host), schema evolution SQL
+wallet/drills/       failure drills, alerting drills, the stepped load test (run from the host),
+                     schema evolution SQL
 infra/debezium/      Kafka Connect image: Debezium, the Confluent Avro converter, liveness probe
 infra/flink/         Flink image (Kafka, Avro-Confluent, Iceberg jars), job SQL, a script that
                      submits the jobs and resubmits lost ones from their checkpoints
 infra/clickhouse/    ClickHouse schema: Kafka engine, materialized views, read-only user
 infra/grafana/       Grafana image with the ClickHouse plugin, provisioning, dashboard JSON
-docs/images/         screenshots used in this README
+infra/prometheus/    scrape config, recording and alert rules, promtool unit tests
+infra/alertmanager/  routing (page or ticket) and inhibition
+infra/marquez/       Marquez config
+observability/       data exporter: freshness, latency, Iceberg tables, contract results
+lineage/             streaming lineage as code (streaming.yml) and the script that sends it
+contracts/           data contracts (ODCS) and the breaking-change check
+docs/                observability, lineage and contracts (observability.md); runbooks.md
+docs/images/         screenshots used in this README and the docs
 tests/               unit tests and DAG integrity tests (run in CI)
-.github/workflows/   CI: ruff, compose validation, dbt parse, tests
+.github/workflows/   CI: ruff, compose validation, dbt parse, tests, promtool and amtool,
+                     data contracts
 ```
 
 ## Troubleshooting
@@ -527,4 +603,6 @@ tests/               unit tests and DAG integrity tests (run in CI)
 - [x] Real-time payment volume to ClickHouse and Grafana (p95 about 2 s end to end)
 - [x] Fraud rules and daily ledger reconciliation
 - [x] Failure drills and load test for the streaming path
-- [ ] Observability, lineage, data contracts, Kubernetes
+- [x] Observability (data SLIs, SLO burn-rate alerts, runbooks, alerting drills), lineage
+  (OpenLineage, Marquez) and data contracts (ODCS)
+- [ ] Kubernetes

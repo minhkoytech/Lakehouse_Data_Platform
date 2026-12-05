@@ -1,0 +1,106 @@
+# Data contract (Open Data Contract Standard v3.2): the e-wallet analytics feed.
+#
+# Produced by the Flink job wallet-analytics-feed: one JSON message per completed
+# transaction on topic wallet.analytics.transactions, keyed by txn_id. Consumed by the fraud
+# rules (Flink) and by ClickHouse, which stores it in wallet.transactions for the dashboards.
+#
+# Rules that need custom SQL are in the source contract (wallet_transactions): on
+# ClickHouse, datacontract-cli runs custom SQL through a temporary view, which the read-only
+# user may not create.
+#
+# Checked in CI against the code on both sides (tests/test_contracts.py: the Flink sink and
+# the ClickHouse Kafka table must declare exactly these fields), and hourly against the
+# ClickHouse table (DAG data_contracts). A message that breaks it lands in
+# wallet.transactions_errors and fires the alert WalletFeedRejectingMessages.
+apiVersion: v3.2.0
+kind: DataContract
+id: wallet-analytics-feed
+name: E-wallet analytics feed
+version: 1.0.0
+status: active
+domain: payments
+tags: [wallet, analytics, kafka, clickhouse]
+
+description:
+  purpose: Completed e-wallet transactions, flat and analytics-ready, within seconds.
+  usage: Real-time dashboards, fraud rules, ad-hoc analytics in ClickHouse.
+  limitations: >-
+    Only final states (succeeded, failed); pending transactions never appear. Delivery is
+    at least once: a transaction can arrive twice with the same txn_id. ClickHouse
+    collapses the copies in background merges; read with FINAL for exact counts.
+
+team:
+  name: wallet-platform
+  description: Owns the wallet database and its CDC pipeline.
+
+# The topic itself is not a server here: ODCS names a Kafka server's topic by the schema's
+# physicalName, which is the ClickHouse table's. It is in customProperties below.
+servers:
+  - server: analytics
+    type: clickhouse
+    description: The ClickHouse copy (ReplacingMergeTree), filled by a Kafka engine table.
+    host: clickhouse
+    port: 8123
+    database: wallet
+
+schema:
+  - name: transactions
+    physicalName: transactions
+    physicalType: table
+    description: One message per completed transaction.
+    customProperties:
+      - property: kafkaTopic
+        value: wallet.analytics.transactions
+      - property: kafkaKey
+        value: txn_id
+    properties:
+      - name: txn_id
+        logicalType: string
+        description: UUID; the message key. Not unique in ClickHouse before merges.
+        required: true
+      - name: txn_type
+        logicalType: string
+        required: true
+        quality:
+          - metric: invalidValues
+            arguments:
+              validValues: [topup, p2p, payment, refund]
+            mustBe: 0
+      - name: status
+        logicalType: string
+        description: Final states only.
+        required: true
+        quality:
+          - metric: invalidValues
+            arguments:
+              validValues: [succeeded, failed]
+            mustBe: 0
+      - name: failure_reason
+        logicalType: string
+      - name: amount
+        logicalType: number
+        logicalTypeOptions:
+          minimum: 1
+        description: VND, positive, as a plain JSON number (366000, never 3.66E+5).
+        required: true
+      - name: from_wallet_id
+        logicalType: integer
+      - name: to_wallet_id
+        logicalType: integer
+      - name: merchant_id
+        logicalType: integer
+      - name: channel
+        logicalType: string
+      - name: created_at
+        logicalType: timestamp
+        description: Commit time in Postgres, UTC, as 'YYYY-MM-DD hh:mm:ss.ffffff' in JSON.
+        required: true
+
+slaProperties:
+  - property: latency
+    description: >-
+      Postgres commit to ClickHouse row, for 99% of transactions (the latency SLO, measured
+      by the data exporter and alerted on by WalletLatencySloBurn).
+    value: 5
+    unit: s
+    element: transactions.created_at

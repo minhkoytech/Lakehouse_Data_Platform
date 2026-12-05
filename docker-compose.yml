@@ -6,6 +6,8 @@
 #   batch     spark, airflow-*            -> Project 1 (weeks 1-5)
 #   stream    wallet-db, redpanda(-console), debezium, wallet-*, flink-*, clickhouse, grafana
 #             -> Project 2
+#   obs       prometheus, alertmanager, exporters, grafana -> metrics and alerts for the others
+#   lineage   marquez(-db, -web), lineage-init -> OpenLineage graph of every job
 #
 # Every port is bound to 127.0.0.1, so nothing is reachable from your network.
 
@@ -52,10 +54,26 @@ x-airflow-common: &airflow-common
     DBT_TARGET_PATH: /tmp/dbt/target
     DBT_LOG_PATH: /tmp/dbt/logs
     DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+    # OpenLineage: every task run is sent to Marquez (profile lineage) with the datasets it
+    # reads and writes. Without Marquez the events are dropped with a warning in the log;
+    # the task itself never fails over lineage.
+    AIRFLOW__OPENLINEAGE__NAMESPACE: lakehouse
+    AIRFLOW__OPENLINEAGE__TRANSPORT: '{"type": "http", "url": "http://marquez:5000", "timeout": 5}'
+    # Read by dbt-ol (gharchive_transform).
+    OPENLINEAGE_URL: http://marquez:5000
+    OPENLINEAGE_NAMESPACE: lakehouse
+    # data_contracts: datacontract-cli reads each server's credentials from these. The
+    # ClickHouse user is Grafana's read-only one.
+    DATACONTRACT_POSTGRES_USERNAME: wallet
+    DATACONTRACT_POSTGRES_PASSWORD: ${WALLET_DB_PASSWORD:-}
+    DATACONTRACT_TRINO_USERNAME: data-contracts
+    DATACONTRACT_CLICKHOUSE_USERNAME: grafana
+    DATACONTRACT_CLICKHOUSE_PASSWORD: ${GRAFANA_CH_PASSWORD:-}
   volumes:
     - ./airflow/dags:/opt/airflow/dags
     - ./jobs:/opt/platform/jobs:ro
     - ./dbt:/opt/platform/dbt:ro
+    - ./contracts:/opt/platform/contracts:ro
     - airflow-logs:/opt/airflow/logs
   user: "${AIRFLOW_UID:-50000}:0"
   restart: unless-stopped
@@ -287,8 +305,9 @@ services:
       POSTGRES_USER: wallet
       POSTGRES_PASSWORD: ${WALLET_DB_PASSWORD:?set WALLET_DB_PASSWORD in .env}
       POSTGRES_DB: wallet
-      # Read by wallet/initdb/10-debezium-user.sh on first start.
+      # Read by wallet/initdb/10-debezium-user.sh and 20-monitoring-user.sh on first start.
       DEBEZIUM_PASSWORD: ${DEBEZIUM_DB_PASSWORD:?set DEBEZIUM_DB_PASSWORD in .env}
+      MONITORING_PASSWORD: ${MONITORING_DB_PASSWORD:?set MONITORING_DB_PASSWORD in .env}
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
@@ -323,6 +342,8 @@ services:
       - "127.0.0.1:18081:18081" # schema registry
     volumes:
       - redpanda-data:/var/lib/redpanda/data
+      # Cluster properties for a new cluster (consumer lag metrics).
+      - ./infra/redpanda/bootstrap.yaml:/etc/redpanda/.bootstrap.yaml:ro
     healthcheck:
       test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
       interval: 10s
@@ -380,6 +401,8 @@ services:
       CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
       DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:?set DEBEZIUM_DB_PASSWORD in .env}
       HEAP_OPTS: -Xms256M -Xmx1G
+      # Prometheus metrics on :9404 (infra/debezium/jmx-exporter.yml), scraped by profile obs.
+      KAFKA_OPTS: -javaagent:/kafka/jmx/jmx_prometheus_javaagent.jar=9404:/kafka/jmx/jmx-exporter.yml
     ports:
       - "127.0.0.1:8083:8083" # Kafka Connect REST
     depends_on:
@@ -457,6 +480,8 @@ services:
         state.backend.type: hashmap
         state.checkpoints.dir: file:///opt/flink/checkpoints
         restart-strategy.type: exponential-delay
+        metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+        metrics.reporter.prom.port: 9249
     ports:
       - "127.0.0.1:8082:8081" # Flink web UI
     volumes:
@@ -518,6 +543,7 @@ services:
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./infra/clickhouse/initdb:/docker-entrypoint-initdb.d:ro
+      - ./infra/clickhouse/config.d/prometheus.xml:/etc/clickhouse-server/config.d/prometheus.xml:ro
     ulimits:
       nofile: { soft: 262144, hard: 262144 }
     healthcheck:
@@ -533,7 +559,7 @@ services:
     restart: unless-stopped
 
   grafana:
-    profiles: [stream]
+    profiles: [stream, obs]
     build: ./infra/grafana
     image: lakehouse-platform/grafana:13.2.6
     environment:
@@ -554,7 +580,138 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
+        required: false # profile obs alone has no ClickHouse
     restart: unless-stopped
+
+  # ---------------------------------------------------------------- obs: metrics and alerts
+  prometheus:
+    profiles: [obs]
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+      - --web.enable-lifecycle # POST /-/reload after editing the config or rules
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    mem_limit: 1g
+    restart: unless-stopped
+
+  alertmanager:
+    profiles: [obs]
+    image: prom/alertmanager:v0.35.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./infra/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    mem_limit: 256m
+    restart: unless-stopped
+
+  # Source database statistics, replication slot included, as the read-only role monitoring
+  # (wallet/initdb/20-monitoring-user.sh).
+  postgres-exporter:
+    profiles: [obs]
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    environment:
+      DATA_SOURCE_URI: wallet-db:5432/wallet?sslmode=disable
+      DATA_SOURCE_USER: monitoring
+      DATA_SOURCE_PASS: ${MONITORING_DB_PASSWORD:?set MONITORING_DB_PASSWORD in .env}
+    mem_limit: 128m
+    restart: unless-stopped
+
+  # Data-level metrics: freshness of each store, end-to-end latency, Iceberg table health
+  # (observability/exporter.py). Reads with read-only roles only.
+  data-exporter:
+    profiles: [obs]
+    build: ./observability
+    image: lakehouse-platform/data-exporter:local
+    environment:
+      MONITORING_DB_PASSWORD: ${MONITORING_DB_PASSWORD:?set MONITORING_DB_PASSWORD in .env}
+      # Grafana's read-only ClickHouse user (infra/clickhouse/initdb/02-grafana-user.sh).
+      CLICKHOUSE_USER: grafana
+      CLICKHOUSE_PASSWORD: ${GRAFANA_CH_PASSWORD:?set GRAFANA_CH_PASSWORD in .env}
+    mem_limit: 256m
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- lineage: OpenLineage
+  # Marquez stores the OpenLineage events of every job: Airflow tasks (provider), dbt models
+  # (dbt-ol) and, since no integration reports them at runtime, the streaming jobs
+  # (lineage-init sends lineage/streaming.yml).
+  marquez-db:
+    profiles: [lineage]
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: marquez
+      POSTGRES_PASSWORD: ${MARQUEZ_DB_PASSWORD:?set MARQUEZ_DB_PASSWORD in .env}
+      POSTGRES_DB: marquez
+    volumes:
+      - marquez-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "marquez"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    mem_limit: 256m
+    restart: unless-stopped
+
+  marquez:
+    profiles: [lineage]
+    image: marquezproject/marquez:0.51.1
+    environment:
+      MARQUEZ_CONFIG: /etc/marquez/marquez.yml
+      MARQUEZ_DB_PASSWORD: ${MARQUEZ_DB_PASSWORD:?set MARQUEZ_DB_PASSWORD in .env}
+      JAVA_OPTS: -Xmx384m
+    ports:
+      - "127.0.0.1:5000:5000" # API; OpenLineage events go to POST /api/v1/lineage
+    volumes:
+      - ./infra/marquez/marquez.yml:/etc/marquez/marquez.yml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5001/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      marquez-db:
+        condition: service_healthy
+    mem_limit: 768m
+    restart: unless-stopped
+
+  marquez-web:
+    profiles: [lineage]
+    image: marquezproject/marquez-web:0.51.1
+    environment:
+      MARQUEZ_HOST: marquez
+      MARQUEZ_PORT: "5000"
+      WEB_PORT: "3000"
+    ports:
+      - "127.0.0.1:3001:3000" # 3000 is Grafana's
+    depends_on:
+      marquez:
+        condition: service_healthy
+    mem_limit: 256m
+    restart: unless-stopped
+
+  # Sends the lineage of the streaming path (lineage/streaming.yml) to Marquez, then exits.
+  lineage-init:
+    profiles: [lineage]
+    build: ./lineage
+    image: lakehouse-platform/lineage:local
+    environment:
+      OPENLINEAGE_URL: http://marquez:5000
+    depends_on:
+      marquez:
+        condition: service_healthy
+    restart: "no"
 
 volumes:
   object-store-data:
@@ -565,3 +722,5 @@ volumes:
   redpanda-data:
   flink-checkpoints:
   clickhouse-data:
+  prometheus-data:
+  marquez-db:

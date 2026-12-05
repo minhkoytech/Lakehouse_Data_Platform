@@ -1,0 +1,151 @@
+# Data contract (Open Data Contract Standard v3.2): the e-wallet transactions table.
+#
+# The producer is the wallet application, which owns the Postgres table. CDC copies it to
+# the lakehouse (lake.wallet.transactions), the analytics feed derives ClickHouse and the
+# fraud rules from it, and the daily reconciliation compares the copies. All of them rely
+# on what this file promises.
+#
+# Checked twice (contracts/README.md):
+# - in CI, against a database built from wallet/initdb: a migration that breaks the
+#   promise fails the pull request, before the change reaches the pipeline;
+# - hourly against the live source and the lake copy (DAG data_contracts), with the
+#   results in lake.platform.data_contract_results and an alert when a check fails.
+apiVersion: v3.2.0
+kind: DataContract
+id: wallet-transactions
+name: E-wallet transactions
+version: 1.0.0
+status: active
+domain: payments
+tags: [wallet, payments, cdc]
+
+description:
+  purpose: >-
+    Every money movement of the e-wallet: top-ups, P2P transfers, merchant payments and
+    refunds, with their status.
+  usage: >-
+    Source of the lakehouse mirror, the real-time analytics and fraud rules, and the daily
+    reconciliation. Amounts are VND, which has no minor unit.
+  limitations: >-
+    A row changes while the payment is pending (status, failure_reason, updated_at);
+    read it through CDC or by updated_at, not as an append-only log. The lake copy is
+    up to a Flink checkpoint (30 s) behind the source.
+
+team:
+  name: wallet-platform
+  description: Owns the wallet database and its CDC pipeline.
+
+servers:
+  - server: source
+    type: postgres
+    description: The application's database (production of this platform).
+    host: wallet-db
+    port: 5432
+    database: wallet
+    schema: public
+  - server: lake
+    type: trino
+    description: The Iceberg mirror written by the Flink job wallet-cdc-to-iceberg.
+    host: trino
+    port: 8080
+    catalog: lake
+    schema: wallet
+
+schema:
+  - name: transactions
+    physicalName: transactions
+    physicalType: table
+    description: One row per money movement, updated in place while it is pending.
+    properties:
+      - name: txn_id
+        logicalType: string
+        description: UUID chosen by the application.
+        primaryKey: true
+        required: true
+      - name: idempotency_key
+        logicalType: string
+        description: Sent again by a retrying client; makes a retry a no-op.
+        required: true
+        unique: true
+      - name: txn_type
+        logicalType: string
+        required: true
+        quality:
+          - metric: invalidValues
+            arguments:
+              validValues: [topup, p2p, payment, refund]
+            mustBe: 0
+      - name: from_wallet_id
+        logicalType: integer
+        description: Debited wallet; null for a top-up.
+      - name: to_wallet_id
+        logicalType: integer
+        description: Credited wallet; null for a merchant payment.
+      - name: merchant_id
+        logicalType: integer
+        description: Set for payments, and for refunds of payments.
+      - name: refund_of
+        logicalType: string
+        description: txn_id of the refunded payment.
+      - name: amount
+        logicalType: number
+        logicalTypeOptions:
+          minimum: 1
+        description: VND, always positive; the direction is given by the wallets.
+        required: true
+      - name: status
+        logicalType: string
+        required: true
+        quality:
+          - metric: invalidValues
+            arguments:
+              validValues: [pending, succeeded, failed]
+            mustBe: 0
+      - name: failure_reason
+        logicalType: string
+        description: Set when status is failed.
+      - name: channel
+        logicalType: string
+        description: >-
+          App, web or API. Optional: added under traffic (a backward compatible change);
+          older rows have none.
+      - name: created_at
+        logicalType: timestamp
+        required: true
+      - name: updated_at
+        logicalType: timestamp
+        required: true
+    quality:
+      - type: sql
+        name: wallets_match_type
+        description: >-
+          A top-up credits one wallet, a P2P transfer moves money between two different
+          wallets, a payment debits a wallet towards a merchant.
+        dimension: conformity
+        query: >-
+          SELECT count(*) FROM {model}
+          WHERE (txn_type = 'topup' AND (to_wallet_id IS NULL OR from_wallet_id IS NOT NULL))
+             OR (txn_type = 'p2p' AND (from_wallet_id IS NULL OR to_wallet_id IS NULL
+                                       OR from_wallet_id = to_wallet_id))
+             OR (txn_type = 'payment' AND (from_wallet_id IS NULL OR merchant_id IS NULL))
+        mustBe: 0
+      - type: sql
+        name: refunds_point_at_a_payment
+        dimension: completeness
+        query: SELECT count(*) FROM {model} WHERE txn_type = 'refund' AND refund_of IS NULL
+        mustBe: 0
+      - type: sql
+        name: failures_have_a_reason
+        dimension: completeness
+        query: SELECT count(*) FROM {model} WHERE status = 'failed' AND failure_reason IS NULL
+        mustBe: 0
+
+slaProperties:
+  - property: latency
+    description: Commit in Postgres to row in the lake copy (Flink checkpoint interval).
+    value: 60
+    unit: s
+    element: transactions.updated_at
+  - property: frequency
+    description: Continuous, through CDC.
+    value: streaming

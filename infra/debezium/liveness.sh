@@ -62,7 +62,9 @@ if [ "${states}" != '"state":"RUNNING"' ]; then
 fi
 
 # Sum of the end offsets of the heartbeat topic's partitions; empty if it cannot be read.
-end=$(KAFKA_HEAP_OPTS="-Xms16m -Xmx64m" timeout 20 /kafka/bin/kafka-get-offsets.sh \
+# KAFKA_OPTS is emptied: the worker's carries the JMX exporter agent, which would try to bind
+# its port again in this JVM, fail, and exit it, so the probe would never see an offset.
+end=$(KAFKA_OPTS="" KAFKA_HEAP_OPTS="-Xms16m -Xmx64m" timeout 20 /kafka/bin/kafka-get-offsets.sh \
     --bootstrap-server "${BOOTSTRAP_SERVERS}" --topic "${TOPIC}" --time -1 2>/dev/null \
     | awk -F: '{ sum += $NF; n++ } END { if (n) print sum }')
 if [ -z "${end}" ]; then

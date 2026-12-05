@@ -1,0 +1,97 @@
+# Batch path (GH Archive) freshness, Iceberg table health, data contracts and the
+# monitoring itself.
+
+groups:
+  - name: gharchive
+    rules:
+      # Hourly ingest: dbt's source freshness warns after 3 hours too (dbt/models/sources.yml).
+      - alert: GhArchiveBronzeStale
+        expr: time() - iceberg_table_last_commit_timestamp_seconds{namespace="bronze", table="gh_events"} > 3 * 3600
+        for: 15m
+        labels: { severity: ticket, pipeline: gharchive }
+        annotations:
+          summary: "No GH Archive hour has landed in bronze for {{ $value | humanizeDuration }}"
+          description: Check the gharchive_ingest DAG in Airflow (paused, failing, or source unavailable).
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#gharchivebronzestale
+
+      # Bronze is fresh but gold is not: the ingest works and the dbt build does not.
+      - alert: GhArchiveGoldStale
+        expr: |
+          time() - iceberg_table_last_commit_timestamp_seconds{namespace="gold", table="gold_repo_daily_activity"} > 4 * 3600
+          and on ()
+          time() - iceberg_table_last_commit_timestamp_seconds{namespace="bronze", table="gh_events"} < 3 * 3600
+        for: 15m
+        labels: { severity: ticket, pipeline: gharchive }
+        annotations:
+          summary: "Gold has not been rebuilt for {{ $value | humanizeDuration }} although bronze is fresh"
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#gharchivegoldstale
+
+  - name: iceberg
+    rules:
+      # A streaming upsert table gets an equality-delete and a position-delete file per
+      # commit, 2 a minute. Daily compaction keeps that under about 3,000.
+      - alert: IcebergCompactionOverdue
+        expr: iceberg_table_delete_files > 6000
+        for: 30m
+        labels: { severity: ticket, pipeline: lakehouse }
+        annotations:
+          summary: "{{ $labels.namespace }}.{{ $labels.table }} has {{ $value | humanize }} delete files"
+          description: >-
+            Every read merges them; the lakehouse_maintenance DAG compacts the table nightly.
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#icebergcompactionoverdue
+
+      # Each commit rewrites the table's metadata file with every snapshot it keeps. Expected
+      # at most: about 840 for a streaming table (6 h kept, expired hourly, 120 commits an
+      # hour), a few hundred for a batch table (7 days of hourly loads).
+      - alert: IcebergTooManySnapshots
+        expr: iceberg_table_snapshots > 2000
+        for: 30m
+        labels: { severity: ticket, pipeline: lakehouse }
+        annotations:
+          summary: "{{ $labels.namespace }}.{{ $labels.table }} keeps {{ $value | humanize }} snapshots"
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#icebergtoomanysnapshots
+
+  # Results of the hourly contract tests (DAG data_contracts), read by the data exporter.
+  - name: data-contracts
+    rules:
+      - alert: DataContractViolated
+        expr: data_contract_checks{result=~"failed|error"} > 0
+        labels: { severity: ticket, pipeline: contracts }
+        annotations:
+          summary: "{{ $value | humanize }} checks of contract {{ $labels.contract }} fail on {{ $labels.server }}"
+          description: >-
+            The data no longer keeps a promise its consumers rely on. The failed checks and
+            their reasons are in lake.platform.data_contract_checks.
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#datacontractviolated
+
+      # Hourly tests: three missed runs mean the DAG is paused or broken, and a violation
+      # would go unnoticed.
+      - alert: DataContractNotTested
+        expr: time() - data_contract_last_run_timestamp_seconds > 3 * 3600
+        for: 15m
+        labels: { severity: ticket, pipeline: contracts }
+        annotations:
+          summary: "Contract {{ $labels.contract }} was last tested on {{ $labels.server }} {{ $value | humanizeDuration }} ago"
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#datacontractnottested
+
+  - name: monitoring
+    rules:
+      # Only targets that were up in the last 6 hours: a profile that is not running is not
+      # an incident. Components with an alert of their own are left out.
+      - alert: TargetDown
+        expr: |
+          up{job!~"redpanda|debezium|clickhouse|flink"} == 0
+          and on (job, instance) max_over_time(up[6h]) == 1
+        for: 5m
+        labels: { severity: ticket, pipeline: platform }
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.job }} ({{ $labels.instance }})"
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#targetdown
+
+      - alert: DataProbeFailing
+        expr: data_probe_success{probe!~"clickhouse|iceberg|postgres"} == 0
+        for: 10m
+        labels: { severity: ticket, pipeline: platform }
+        annotations:
+          summary: "The data exporter's {{ $labels.probe }} probe keeps failing"
+          runbook_url: https://github.com/minhkoytech/Lakehouse_Data_Platform/blob/main/docs/runbooks.md#dataprobefailing

@@ -1,7 +1,8 @@
 # Lakehouse Data Platform
 
 A local, production-shaped data platform for batch and streaming pipelines: S3-compatible
-storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Compose.
+storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, in Docker Compose. The batch
+lakehouse also runs on Kubernetes.
 
 > **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
 > dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
@@ -13,7 +14,10 @@ storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, all in Docker Co
 > and data contracts in place**: SLIs measured on the data, burn-rate alerts with runbooks
 > and timed alerting drills, one OpenLineage graph across batch and streaming, and data
 > contracts tested in CI and hourly ([docs/observability.md](docs/observability.md)).
-> **Next: Kubernetes.**
+> **Batch lakehouse on Kubernetes**: a kind cluster with the official Airflow
+> (KubernetesExecutor, a pod per task) and Trino charts, and Spark executors as pods. GH
+> Archive runs end to end on it, and a kind smoke test runs in CI
+> ([docs/kubernetes.md](docs/kubernetes.md)).
 
 ## Architecture
 
@@ -70,6 +74,9 @@ Logins are in `.env`: the S3 keys for the RustFS console, and `AIRFLOW_ADMIN_USE
 
 - About 10 GB of free disk for images. The first Spark build downloads about 600 MB of jars,
   mostly the AWS SDK bundle.
+- For Kubernetes only: [kind](https://kind.sigs.k8s.io/) and [Helm](https://helm.sh/)
+  (Windows: `winget install Kubernetes.kind Helm.Helm`), and kubectl, which Docker Desktop
+  includes.
 
 ## Quick start
 
@@ -508,6 +515,34 @@ docker compose --profile stream --profile obs --profile lineage up -d
 
 ![Platform health dashboard](docs/images/platform-health-dashboard.png)
 
+## Kubernetes
+
+Full write-up: [docs/kubernetes.md](docs/kubernetes.md). The GH Archive pipeline runs
+unchanged on a local [kind](https://kind.sigs.k8s.io/) cluster, on the same host ports:
+
+```bash
+docker compose stop   # same ports, and the memory is needed
+k8s/up.sh             # cluster, images, secrets, manifests and Helm charts; safe to run again
+k8s/smoke.sh          # platform_smoke_test: a pod per task, the Spark write on executor pods
+k8s/down.sh           # delete the cluster and its data
+```
+
+- **Runs end to end**: three hours of 2024 data (640,000 events) went from download to gold in
+  about four minutes, with each task in its own pod; bronze, silver and gold agree on all
+  2.8 million events loaded. A kind cluster runs the smoke test in CI.
+- **Official charts where they exist**: Airflow (`apache-airflow/airflow`) with the
+  KubernetesExecutor, and Trino (`trino/trino`) with a coordinator and a worker. Storage, the
+  Iceberg catalog, Spark Connect and Airflow's database are plain manifests (Kustomize).
+- **Same names as Compose**, so the DAGs, jobs and dbt project run on both without a change;
+  `tests/test_k8s.py` keeps names, ports, image versions and Spark settings in step.
+- **Spark executors are pods**, started by the Spark Connect server when a query needs them
+  and stopped after a minute idle.
+- **The code is in the image**, tagged with a hash of the code; task logs go to object
+  storage, because each task's pod is deleted when it ends.
+- **Found along the way:** Trino's worker was OOMKilled during dbt builds with the heap at
+  80% of its pod, as on Compose: the JVM needs about 1.5 GB outside the heap. It now runs at
+  60%.
+
 ## Profiles
 
 `COMPOSE_PROFILES` in `.env` decides which optional services start:
@@ -550,6 +585,9 @@ docker compose --profile stream --profile obs --profile lineage up -d
 - **Contracts in ODCS, tested where the data lives.** The Open Data Contract Standard keeps
   the contracts tool-neutral; datacontract-cli runs them in CI and against Postgres, Trino
   and ClickHouse every hour.
+- **KubernetesExecutor on Kubernetes.** A pod per task isolates memory and failures and
+  leaves nothing idle between runs, at the cost of 10 to 30 seconds of pod startup per task:
+  a good trade for hourly batches, a poor one for many tasks of a few seconds.
 
 ## Repository layout
 
@@ -576,11 +614,17 @@ infra/marquez/       Marquez config
 observability/       data exporter: freshness, latency, Iceberg tables, contract results
 lineage/             streaming lineage as code (streaming.yml) and the script that sends it
 contracts/           data contracts (ODCS) and the breaking-change check
-docs/                observability, lineage and contracts (observability.md); runbooks.md
+k8s/                 Kubernetes: kind cluster config, up/smoke/down scripts
+k8s/base/            Kustomize manifests: RustFS, bucket Job, Iceberg REST, Spark Connect and its
+                     RBAC, Airflow's Postgres
+k8s/helm/            values for the official Airflow and Trino charts
+k8s/images/          Airflow image with the DAGs, jobs, dbt project and contracts baked in
+docs/                observability, lineage and contracts (observability.md); runbooks.md;
+                     the batch lakehouse on Kubernetes (kubernetes.md)
 docs/images/         screenshots used in this README and the docs
 tests/               unit tests and DAG integrity tests (run in CI)
 .github/workflows/   CI: ruff, compose validation, dbt parse, tests, promtool and amtool,
-                     data contracts
+                     data contracts, a kind cluster with the smoke test
 ```
 
 ## Troubleshooting
@@ -591,6 +635,10 @@ tests/               unit tests and DAG integrity tests (run in CI)
 - **The Spark build fails with "HADOOP_VERSION ... does not match".** The Spark base image
   changed. Update `HADOOP_VERSION` and `AWS_SDK_VERSION` in `infra/spark/Dockerfile`.
 - **Start from scratch.** `docker compose down -v` deletes every volume, and with them all data.
+- **`kind create cluster` fails with "port is already allocated".** The Compose stack still
+  holds the ports: `docker compose stop`, then run `k8s/up.sh` again.
+- **A pod on Kubernetes is not starting.** `kubectl -n lakehouse describe pod <pod>` shows why
+  (image, memory, volume); `kubectl -n lakehouse logs <pod>` shows its log.
 
 ## Roadmap
 
@@ -605,4 +653,5 @@ tests/               unit tests and DAG integrity tests (run in CI)
 - [x] Failure drills and load test for the streaming path
 - [x] Observability (data SLIs, SLO burn-rate alerts, runbooks, alerting drills), lineage
   (OpenLineage, Marquez) and data contracts (ODCS)
-- [ ] Kubernetes
+- [x] Kubernetes: the batch lakehouse on kind with the official Airflow and Trino charts,
+  the KubernetesExecutor and Spark executors as pods

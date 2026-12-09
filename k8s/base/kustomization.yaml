@@ -1,0 +1,32 @@
+# Core lakehouse services: storage, catalog, Spark Connect and Airflow's database.
+# Trino and Airflow come from their official Helm charts (k8s/helm). Secrets are created
+# from .env by k8s/up.sh, so no secret is ever written to a file in this repository.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: lakehouse
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: lakehouse-platform
+resources:
+  - namespace.yaml
+  - object-store.yaml
+  - storage-init.yaml
+  - iceberg-rest.yaml
+  - spark.yaml
+  - airflow-db.yaml
+configMapGenerator:
+  # Fixed name: the Helm values of Trino and Airflow refer to it.
+  - name: s3-client
+    options:
+      disableNameSuffixHash: true
+    literals:
+      - AWS_ENDPOINT_URL=http://object-store:9000
+      - AWS_REGION=us-east-1
+      - AWS_DEFAULT_REGION=us-east-1
+      # Recent AWS SDKs send extra checksums by default; S3-compatible stores may reject them.
+      - AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+      - AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+  # Hashed name: editing spark-defaults.conf rolls the Spark pod on the next apply.
+  - name: spark-defaults
+    files:
+      - spark-defaults.conf

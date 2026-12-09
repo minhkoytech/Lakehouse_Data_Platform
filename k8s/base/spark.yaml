@@ -1,0 +1,113 @@
+# Spark Connect server. It is the driver of one long-running Spark application; executors
+# are pods it starts through the Kubernetes API when a query needs them, and stops when they
+# sit idle (dynamic allocation, see spark-defaults.conf).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spark
+---
+# What the driver needs to manage its executor pods, and nothing outside this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spark-driver
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, configmaps, persistentvolumeclaims]
+    verbs: [create, get, list, watch, patch, update, delete, deletecollection]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spark-driver
+subjects:
+  - kind: ServiceAccount
+    name: spark
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spark-driver
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spark
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: spark
+  ports:
+    - { name: connect, port: 15002, targetPort: connect, nodePort: 31502 }
+    - { name: ui, port: 4040, targetPort: ui, nodePort: 30440 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark
+spec:
+  replicas: 1
+  # One driver at a time: a second one would start its own executors.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spark
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spark
+    spec:
+      serviceAccountName: spark
+      containers:
+        - name: spark-connect
+          image: lakehouse-platform/spark:4.0.1
+          command: ["/opt/spark/sbin/start-connect-server.sh"]
+          # Executors connect back to the driver on the pod's IP. With the pod's name, each
+          # executor pod is owned by this pod, so Kubernetes deletes them along with it.
+          args:
+            - --conf
+            - spark.driver.host=$(POD_IP)
+            - --conf
+            - spark.kubernetes.driver.pod.name=$(POD_NAME)
+          env:
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            # Keep the server in the foreground, so its log is the pod's log.
+            - { name: SPARK_NO_DAEMONIZE, value: "true" }
+            - { name: SPARK_LOG_DIR, value: /tmp/spark-logs }
+            - { name: SPARK_PID_DIR, value: /tmp }
+          envFrom:
+            - configMapRef: { name: s3-client }
+            - secretRef: { name: lakehouse-s3 }
+          ports:
+            - { name: connect, containerPort: 15002 }
+            - { name: ui, containerPort: 4040 }
+            - { name: driver, containerPort: 7078 }
+            - { name: blockmanager, containerPort: 7079 }
+          volumeMounts:
+            - name: conf
+              mountPath: /opt/spark/conf/spark-defaults.conf
+              subPath: spark-defaults.conf
+          # Ready once Spark Connect listens. At startup the driver waits one second for its
+          # own pod to be Ready, which cannot happen before it listens, so the log shows
+          # "Timed out waiting for [1000] milliseconds for [Pod]". That is expected: the
+          # driver goes on, and executors still get this pod as their owner.
+          readinessProbe:
+            tcpSocket: { port: connect }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: connect }
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            failureThreshold: 6
+          # 1.5 GB of heap (spark-defaults.conf); measured about 1.1 GiB in use.
+          resources:
+            requests: { cpu: 250m, memory: 1536Mi }
+            limits: { memory: 2Gi }
+      volumes:
+        - name: conf
+          configMap:
+            name: spark-defaults

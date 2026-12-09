@@ -1,0 +1,59 @@
+# Airflow's metadata database. The chart's bundled PostgreSQL is turned off
+# (k8s/helm/airflow-values.yaml): this is the same image as in docker-compose.yml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: airflow-db
+spec:
+  selector:
+    app.kubernetes.io/name: airflow-db
+  ports:
+    - { name: postgres, port: 5432, targetPort: postgres }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: airflow-db
+spec:
+  serviceName: airflow-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: airflow-db
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: airflow-db
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16.16-alpine
+          env:
+            - { name: POSTGRES_USER, value: airflow }
+            - { name: POSTGRES_DB, value: airflow }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: airflow-db, key: password } }
+            # A subdirectory: the volume's root may hold lost+found, which initdb refuses.
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "airflow"] }
+            periodSeconds: 5
+          livenessProbe:
+            exec: { command: ["pg_isready", "-U", "airflow"] }
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 512Mi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 5Gi

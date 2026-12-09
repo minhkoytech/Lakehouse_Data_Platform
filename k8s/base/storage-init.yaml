@@ -1,0 +1,45 @@
+# Creates the buckets, then exits. Safe to run again: existing buckets are kept.
+# k8s/up.sh deletes the finished Job before each apply, because a Job's pod spec is immutable.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: storage-init
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: storage-init
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: create-buckets
+          image: amazon/aws-cli:2.42.1
+          envFrom:
+            - configMapRef: { name: s3-client }
+            - secretRef: { name: lakehouse-s3 }
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              attempts=0
+              until aws s3api list-buckets > /dev/null 2>&1; do
+                attempts=$((attempts + 1))
+                if [ "$attempts" -ge 90 ]; then
+                  echo "object storage not reachable after 3 minutes:" >&2
+                  aws s3api list-buckets
+                  exit 1
+                fi
+                echo "waiting for object storage..."
+                sleep 2
+              done
+              # airflow-logs: task logs, because KubernetesExecutor deletes each task's pod.
+              for bucket in raw warehouse airflow-logs; do
+                if aws s3api head-bucket --bucket "$bucket" > /dev/null 2>&1; then
+                  echo "bucket $bucket already exists"
+                else
+                  aws s3 mb "s3://$bucket" || exit 1
+                fi
+              done
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }

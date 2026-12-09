@@ -1,0 +1,21 @@
+# Local Kubernetes cluster for the batch lakehouse (k8s/up.sh creates it).
+#
+# One node: kind runs each node as a Docker container, so more nodes only cost memory on a
+# laptop. Every workload still runs as its own pod, scheduled by Kubernetes.
+#
+# Host ports are the same as in docker-compose.yml, so the laptop commands in the README work
+# unchanged. Stop the Compose stack first: both cannot bind the same ports.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: lakehouse
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      # containerPort = the NodePort of each Service (k8s/base, k8s/helm).
+      - { containerPort: 30080, hostPort: 8080, listenAddress: 127.0.0.1 } # Airflow UI and API
+      - { containerPort: 30090, hostPort: 8090, listenAddress: 127.0.0.1 } # Trino
+      - { containerPort: 30900, hostPort: 9000, listenAddress: 127.0.0.1 } # RustFS S3 API
+      - { containerPort: 30901, hostPort: 9001, listenAddress: 127.0.0.1 } # RustFS console
+      - { containerPort: 30181, hostPort: 8181, listenAddress: 127.0.0.1 } # Iceberg REST catalog
+      - { containerPort: 31502, hostPort: 15002, listenAddress: 127.0.0.1 } # Spark Connect
+      - { containerPort: 30440, hostPort: 4040, listenAddress: 127.0.0.1 } # Spark UI

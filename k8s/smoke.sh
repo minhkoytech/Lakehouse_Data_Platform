@@ -10,9 +10,10 @@ DAG=platform_smoke_test
 TIMEOUT_S=${SMOKE_TIMEOUT_S:-900}
 airflow() { kubectl -n "$NS" exec deploy/airflow-scheduler -c scheduler -- airflow "$@"; }
 # Pods scheduled in the namespace since $1 (Kubernetes keeps these events for an hour).
+# creationTimestamp is always set; eventTime is empty on some events and prints as "null".
 scheduled_pods() {
   kubectl -n "$NS" get events --field-selector reason=Scheduled \
-    -o jsonpath='{range .items[*]}{.eventTime}{.firstTimestamp} {.involvedObject.name}{"\n"}{end}' |
+    -o jsonpath='{range .items[*]}{.metadata.creationTimestamp} {.involvedObject.name}{"\n"}{end}' |
     awk -v since="$1" '$1 >= since { print $2 }' | sort -u
 }
 

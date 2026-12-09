@@ -25,3 +25,11 @@ logs/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Terraform: providers, local state (cluster credentials), plan files, kubeconfig copies
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+crash.log
+terraform/cluster/*-config

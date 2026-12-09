@@ -1,6 +1,7 @@
 # Core lakehouse services: storage, catalog, Spark Connect and Airflow's database.
-# Trino and Airflow come from their official Helm charts (k8s/helm). Secrets are created
-# from .env by k8s/up.sh, so no secret is ever written to a file in this repository.
+# Trino and Airflow come from their official Helm charts (k8s/helm). Terraform applies all
+# of it (terraform/platform) and creates the secrets from .env, so no secret is ever written
+# to a file in this repository or to Terraform's state.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: lakehouse

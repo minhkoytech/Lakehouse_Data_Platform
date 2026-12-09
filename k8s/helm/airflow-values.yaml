@@ -1,12 +1,13 @@
 # Apache Airflow from the official chart (apache-airflow/airflow 1.22.0) with the
 # KubernetesExecutor: every task instance runs in a pod of its own, started for that task
-# and deleted after it. k8s/up.sh sets the image tag and the admin login.
+# and deleted after it. Terraform (terraform/platform/charts.tf) installs it and sets the
+# image tag and the admin user's name.
 
 airflowVersion: "3.3.2"
 images:
   airflow:
     # infra/airflow/Dockerfile plus the DAGs, jobs, dbt project and contracts
-    # (k8s/images/airflow.Dockerfile). Tag set by k8s/up.sh from the code it contains.
+    # (k8s/images/airflow.Dockerfile). Tag: a hash of the code it contains (k8s/up.sh).
     repository: lakehouse-platform/airflow-k8s
     pullPolicy: IfNotPresent
 
@@ -21,7 +22,8 @@ postgresql:
 data:
   metadataSecretName: airflow-metadata
 
-# Created by k8s/up.sh, so a helm upgrade never rotates them under running tasks.
+# Created by Terraform (terraform/platform/main.tf), so a chart upgrade never rotates them
+# under running tasks.
 fernetKeySecretName: airflow-fernet-key
 jwtSecretName: airflow-jwt
 apiSecretKeySecretName: airflow-api-secret-key
@@ -31,7 +33,31 @@ createUserJob:
     email: airflow@example.com
     firstName: Airflow
     lastName: Admin
-    # username and password: from AIRFLOW_ADMIN_USER / AIRFLOW_ADMIN_PASSWORD in .env.
+    # username: AIRFLOW_ADMIN_USER in .env, set by Terraform.
+  # The password comes from the airflow-admin secret rather than from a chart value, so it
+  # is in no Helm release and in no Terraform state. Kubernetes replaces $(VAR) in args with
+  # the container's variable. Otherwise the chart's own arguments.
+  env:
+    - name: AIRFLOW_ADMIN_PASSWORD
+      valueFrom:
+        secretKeyRef: { name: airflow-admin, key: password }
+  args:
+    - bash
+    - -c
+    - exec airflow users create "$@"
+    - --
+    - -r
+    - "{{ .Values.createUserJob.defaultUser.role }}"
+    - -u
+    - "{{ .Values.createUserJob.defaultUser.username }}"
+    - -e
+    - "{{ .Values.createUserJob.defaultUser.email }}"
+    - -f
+    - "{{ .Values.createUserJob.defaultUser.firstName }}"
+    - -l
+    - "{{ .Values.createUserJob.defaultUser.lastName }}"
+    - -p
+    - $(AIRFLOW_ADMIN_PASSWORD)
 
 # Same host port as docker-compose.yml (k8s/kind-cluster.yaml maps 8080 to this NodePort).
 apiServer:

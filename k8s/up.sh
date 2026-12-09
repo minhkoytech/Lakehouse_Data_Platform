@@ -1,45 +1,57 @@
 #!/usr/bin/env bash
-# Creates the kind cluster (if missing) and deploys the batch lakehouse to it:
-# storage, catalog, Spark Connect, Trino and Airflow. Safe to run again after a change.
+# Deploys the batch lakehouse to a local kind cluster with Terraform: first the cluster
+# (terraform/cluster), then everything in it (terraform/platform): storage, catalog, Spark
+# Connect, Trino and Airflow. Safe to run again: with nothing changed, nothing changes.
 #
 #   k8s/up.sh            from the repository root, with .env filled in (see .env.example)
 #
-# Needs docker, kind, kubectl and helm. Stop the Compose stack first (same host ports).
+# Needs docker, kind, kubectl, terraform and curl. Stop the Compose stack first (same host
+# ports). Between the two Terraform configurations, this script builds the images and loads
+# them into the cluster, and downloads the charts: build artefacts, not infrastructure.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-CLUSTER=lakehouse
-NS=lakehouse
-AIRFLOW_CHART_VERSION=1.22.0
-TRINO_CHART_VERSION=1.45.0
 SPARK_IMAGE=lakehouse-platform/spark:4.0.1
 AIRFLOW_BASE_IMAGE=lakehouse-platform/airflow:3.3.2
 # Images the cluster pulls itself if they are not in the local Docker cache.
 PUBLIC_IMAGES=(rustfs/rustfs:1.0.6 amazon/aws-cli:2.42.1 apache/iceberg-rest-fixture:1.10.1
   postgres:16.16-alpine trinodb/trino:484)
+# Charts: name, version, SHA-256 of the archive (the digest in the chart repository's index)
+# and the URLs to download it from, tried in turn. The Airflow chart's index points at
+# archive.apache.org, which is often slow or unreachable; the Apache CDN serves the same
+# file while the version is current.
+AIRFLOW_CHART=(airflow 1.22.0 1f7d1dfe3d58e2c54899950aba907a43625a18c8b6fb3c54760c21592129a5b6
+  https://dlcdn.apache.org/airflow/helm-chart/1.22.0/airflow-1.22.0.tgz
+  https://archive.apache.org/dist/airflow/helm-chart/1.22.0/airflow-1.22.0.tgz)
+TRINO_CHART=(trino 1.45.0 44d918d371fd68bded77725cf9bb1f85e6dec595d36ac156a1f42b135641f830
+  https://github.com/trinodb/charts/releases/download/trino-1.45.0/trino-1.45.0.tgz)
 
 log() { printf '\n==> %s\n' "$*"; }
+tf() { terraform -chdir="terraform/$1" "${@:2}"; }
+# Terraform on Windows wants C:/... paths, not Git Bash's /c/...
+native_path() { if command -v cygpath > /dev/null; then cygpath -m "$1"; else echo "$1"; fi; }
 
-# Charts are downloaded once and kept, so later runs need no network for them. Each source
-# is tried in turn: the Airflow chart index points at archive.apache.org, which is often slow
-# or unreachable, and the Apache CDN serves the same file.
+# Charts are downloaded once and kept, so later runs need no network for them.
 CHART_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lakehouse-platform/charts"
-chart() { # chart NAME VERSION SOURCE... -> prints the path of the chart archive
-  local name=$1 version=$2 file="$CHART_CACHE/$1-$2.tgz" source
-  shift 2
-  [ -f "$file" ] && { echo "$file"; return; }
-  mkdir -p "$CHART_CACHE"
-  for source in "$@"; do
-    case "$source" in
-      *.tgz) helm pull "$source" -d "$CHART_CACHE" > /dev/null ;;
-      *) helm pull "$name" --repo "$source" --version "$version" -d "$CHART_CACHE" > /dev/null ;;
-    esac && [ -f "$file" ] && { echo "$file"; return; }
-    echo "could not download $name $version from $source" >&2
-  done
-  return 1
+chart() { # chart NAME VERSION SHA256 URL... -> prints the path of the checked archive
+  local file="$CHART_CACHE/$1-$2.tgz" sha=$3 url
+  if [ ! -f "$file" ]; then
+    mkdir -p "$CHART_CACHE"
+    for url in "${@:4}"; do
+      curl -fsSL --max-time 120 -o "$file.part" "$url" && mv "$file.part" "$file" && break
+      echo "could not download $1 $2 from $url" >&2
+    done
+  fi
+  [ -f "$file" ] || return 1
+  if ! echo "$sha  $file" | sha256sum -c --status; then
+    echo "$file does not match its pinned checksum; deleted it" >&2
+    rm -f "$file"
+    return 1
+  fi
+  native_path "$file"
 }
 
-for tool in docker kind kubectl helm; do
+for tool in docker kind kubectl terraform curl; do
   command -v "$tool" > /dev/null || { echo "$tool not found on PATH" >&2; exit 1; }
 done
 [ -f .env ] || { echo ".env not found: copy .env.example to .env and set the secrets" >&2; exit 1; }
@@ -48,13 +60,20 @@ set -a
 . ./.env
 set +a
 
-log "Cluster"
-if grep -qx "$CLUSTER" <<< "$(kind get clusters 2> /dev/null)"; then
-  echo "kind cluster $CLUSTER already exists"
-else
-  kind create cluster --config k8s/kind-cluster.yaml --wait 2m
+log "Cluster (terraform/cluster)"
+tf cluster init -input=false > /dev/null
+tf cluster plan -input=false -no-color -out=tfplan | grep -E '^(Plan:|No changes)'
+# kind cannot change a cluster in place, so any change to k8s/kind-cluster.yaml plans a new
+# cluster, and the old one goes with its data. Never do that without being asked.
+if grep -q '"actions":\[[^]]*"delete"' <<< "$(tf cluster show -json tfplan)"; then
+  tf cluster show -no-color tfplan >&2
+  echo "This plan replaces the kind cluster, which deletes everything in it." \
+    "Run k8s/down.sh first if that is what you want." >&2
+  exit 1
 fi
-kubectl config use-context "kind-$CLUSTER" > /dev/null
+tf cluster apply -input=false tfplan
+CLUSTER=$(tf cluster output -raw name)
+kubectl config use-context "$(tf cluster output -raw context_name)" > /dev/null
 
 log "Images"
 # No provenance attestation: it carries a timestamp, so every build, even one served from
@@ -76,7 +95,8 @@ build -t "$AIRFLOW_IMAGE" -f k8s/images/airflow.Dockerfile \
   --build-arg BASE_IMAGE="$AIRFLOW_BASE_IMAGE" .
 # kind nodes cannot see the host's images: copy them in, unless the node already has this
 # exact build. kind's own check compares IDs that never match with Docker's containerd image
-# store (manifest digest against config digest) and would copy gigabytes on every run.
+# store (manifest digest against config digest) and would copy gigabytes on every run. The
+# provider's kind_load resource has the same problem, and cannot tell a rebuilt image apart.
 on_node() {
   grep -q "$(docker image inspect --format '{{.Id}}' "$1")" <<< \
     "$(docker exec "$CLUSTER-control-plane" ctr -n k8s.io images ls "name==docker.io/$1" 2> /dev/null)"
@@ -97,58 +117,31 @@ for image in "${PUBLIC_IMAGES[@]}"; do
   rm -f "$archive"
 done
 
-log "Namespace and secrets (from .env)"
-# k8s/base owns the namespace (and its labels); this only makes sure it exists for the secrets.
-kubectl get namespace "$NS" > /dev/null 2>&1 || kubectl create namespace "$NS"
-apply_secret() { kubectl -n "$NS" create secret generic "$@" --dry-run=client -o yaml | kubectl apply -f -; }
-existing_secret() {
-  kubectl -n "$NS" get secret "$1" -o "jsonpath={.data.$2}" 2> /dev/null | base64 -d 2> /dev/null || true
-}
-random_key() { head -c 32 /dev/urandom | base64 | tr '+/' '-_'; }
+log "Charts"
+trino_chart=$(chart "${TRINO_CHART[@]}")
+airflow_chart=$(chart "${AIRFLOW_CHART[@]}")
+printf '%s\n' "$trino_chart" "$airflow_chart"
 
-apply_secret lakehouse-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}" \
-  --from-literal=AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}"
-: "${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in .env}"
-apply_secret airflow-db --from-literal=password="$AIRFLOW_DB_PASSWORD"
-apply_secret airflow-metadata \
-  --from-literal=connection="postgresql://airflow:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/airflow"
-apply_secret airflow-jwt --from-literal=jwt-secret="${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}"
-# An empty AIRFLOW_FERNET_KEY gets a generated key, kept across runs: a new key would make
-# the connections and variables already stored in the database unreadable.
-fernet_key="${AIRFLOW_FERNET_KEY:-$(existing_secret airflow-fernet-key fernet-key)}"
-apply_secret airflow-fernet-key --from-literal=fernet-key="${fernet_key:-$(random_key)}"
-api_key="$(existing_secret airflow-api-secret-key api-secret-key)"
-apply_secret airflow-api-secret-key --from-literal=api-secret-key="${api_key:-$(random_key)}"
+log "Platform (terraform/platform)"
+# Secrets from .env, as ephemeral variables: Terraform sends them to the cluster and keeps
+# none of them in a plan file or its state. The apply needs them again.
+export TF_VAR_s3_access_key="${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}"
+export TF_VAR_s3_secret_key="${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}"
+export TF_VAR_airflow_db_password="${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in .env}"
+export TF_VAR_airflow_jwt_secret="${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}"
+export TF_VAR_airflow_fernet_key="${AIRFLOW_FERNET_KEY:-}"
+export TF_VAR_airflow_admin_password="${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}"
+export TF_VAR_airflow_admin_user="${AIRFLOW_ADMIN_USER:-airflow}"
+tf platform init -input=false > /dev/null
+tf platform plan -input=false -no-color -out=tfplan \
+  -var "airflow_image_tag=$code_hash" \
+  -var "trino_chart=$trino_chart" \
+  -var "airflow_chart=$airflow_chart" | grep -E '^(Plan:|No changes)'
+tf platform apply -input=false tfplan
+NS=$(tf platform output -raw namespace)
 
-log "Storage, catalog, Spark Connect and Airflow's database"
-kubectl -n "$NS" delete job storage-init --ignore-not-found
-kubectl apply -k k8s/base
-kubectl -n "$NS" rollout status statefulset/object-store --timeout=5m
-kubectl -n "$NS" wait --for=condition=complete job/storage-init --timeout=5m
-kubectl -n "$NS" rollout status deployment/iceberg-rest --timeout=5m
-kubectl -n "$NS" rollout status statefulset/airflow-db --timeout=5m
-kubectl -n "$NS" rollout status deployment/spark --timeout=10m
-
-log "Trino (chart trino/trino $TRINO_CHART_VERSION)"
-trino_chart=$(chart trino "$TRINO_CHART_VERSION" https://trinodb.github.io/charts)
-helm upgrade --install trino "$trino_chart" -n "$NS" -f k8s/helm/trino-values.yaml \
-  --wait --timeout 10m
-
-log "Airflow (chart apache-airflow/airflow $AIRFLOW_CHART_VERSION, image $AIRFLOW_IMAGE)"
-# The password goes in through a file, so no character in it needs escaping for --set.
-password_file=$(mktemp)
-trap 'rm -f "$password_file"' EXIT
-printf '%s' "${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}" > "$password_file"
-# No --wait: the chart's migration job is a post-install hook, and the Airflow pods wait for
-# it, so --wait would deadlock. The rollouts below wait instead.
-airflow_chart=$(chart airflow "$AIRFLOW_CHART_VERSION" https://airflow.apache.org \
-  "https://dlcdn.apache.org/airflow/helm-chart/$AIRFLOW_CHART_VERSION/airflow-$AIRFLOW_CHART_VERSION.tgz")
-helm upgrade --install airflow "$airflow_chart" -n "$NS" -f k8s/helm/airflow-values.yaml \
-  --set-string images.airflow.tag="$code_hash" \
-  --set-string createUserJob.defaultUser.username="${AIRFLOW_ADMIN_USER:-airflow}" \
-  --set-file createUserJob.defaultUser.password="$password_file" \
-  --timeout 15m
+log "Waiting for Airflow"
+# The apply waited for everything else, the bucket Job included.
 for component in api-server scheduler dag-processor; do
   kubectl -n "$NS" rollout status "deployment/airflow-$component" --timeout=10m
 done

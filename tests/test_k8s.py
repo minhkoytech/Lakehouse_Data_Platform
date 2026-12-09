@@ -18,7 +18,7 @@ K8S = ROOT / "k8s"
 COMPOSE = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
 AIRFLOW_VALUES = yaml.safe_load((K8S / "helm" / "airflow-values.yaml").read_text())
 TRINO_VALUES = yaml.safe_load((K8S / "helm" / "trino-values.yaml").read_text())
-# Helm release names (k8s/up.sh): the chart names its Services after them.
+# Helm release names (terraform/platform/charts.tf): the chart names its Services after them.
 HELM_SERVICES = {"trino", "airflow-api-server"}
 # Where the two setups name the same thing differently.
 COMPOSE_NAME = {"airflow-api-server": "airflow-apiserver"}

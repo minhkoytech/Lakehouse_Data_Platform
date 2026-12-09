@@ -1,4 +1,5 @@
-# Local Kubernetes cluster for the batch lakehouse (k8s/up.sh creates it).
+# Local Kubernetes cluster for the batch lakehouse. Terraform creates it from this file
+# (terraform/cluster/main.tf).
 #
 # One node: kind runs each node as a Docker container, so more nodes only cost memory on a
 # laptop. Every workload still runs as its own pod, scheduled by Kubernetes.

@@ -1,5 +1,6 @@
 # Creates the buckets, then exits. Safe to run again: existing buckets are kept.
-# k8s/up.sh deletes the finished Job before each apply, because a Job's pod spec is immutable.
+# A Job's pod spec is immutable: when this file changes, Terraform replaces the Job, and the
+# new one runs again.
 apiVersion: batch/v1
 kind: Job
 metadata:

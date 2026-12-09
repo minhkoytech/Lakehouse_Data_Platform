@@ -20,6 +20,25 @@ PUBLIC_IMAGES=(rustfs/rustfs:1.0.6 amazon/aws-cli:2.42.1 apache/iceberg-rest-fix
 
 log() { printf '\n==> %s\n' "$*"; }
 
+# Charts are downloaded once and kept, so later runs need no network for them. Each source
+# is tried in turn: the Airflow chart index points at archive.apache.org, which is often slow
+# or unreachable, and the Apache CDN serves the same file.
+CHART_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/lakehouse-platform/charts"
+chart() { # chart NAME VERSION SOURCE... -> prints the path of the chart archive
+  local name=$1 version=$2 file="$CHART_CACHE/$1-$2.tgz" source
+  shift 2
+  [ -f "$file" ] && { echo "$file"; return; }
+  mkdir -p "$CHART_CACHE"
+  for source in "$@"; do
+    case "$source" in
+      *.tgz) helm pull "$source" -d "$CHART_CACHE" > /dev/null ;;
+      *) helm pull "$name" --repo "$source" --version "$version" -d "$CHART_CACHE" > /dev/null ;;
+    esac && [ -f "$file" ] && { echo "$file"; return; }
+    echo "could not download $name $version from $source" >&2
+  done
+  return 1
+}
+
 for tool in docker kind kubectl helm; do
   command -v "$tool" > /dev/null || { echo "$tool not found on PATH" >&2; exit 1; }
 done
@@ -93,8 +112,9 @@ kubectl -n "$NS" rollout status statefulset/airflow-db --timeout=5m
 kubectl -n "$NS" rollout status deployment/spark --timeout=10m
 
 log "Trino (chart trino/trino $TRINO_CHART_VERSION)"
-helm upgrade --install trino trino --repo https://trinodb.github.io/charts \
-  --version "$TRINO_CHART_VERSION" -n "$NS" -f k8s/helm/trino-values.yaml --wait --timeout 10m
+trino_chart=$(chart trino "$TRINO_CHART_VERSION" https://trinodb.github.io/charts)
+helm upgrade --install trino "$trino_chart" -n "$NS" -f k8s/helm/trino-values.yaml \
+  --wait --timeout 10m
 
 log "Airflow (chart apache-airflow/airflow $AIRFLOW_CHART_VERSION, image $AIRFLOW_IMAGE)"
 # The password goes in through a file, so no character in it needs escaping for --set.
@@ -103,8 +123,9 @@ trap 'rm -f "$password_file"' EXIT
 printf '%s' "${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}" > "$password_file"
 # No --wait: the chart's migration job is a post-install hook, and the Airflow pods wait for
 # it, so --wait would deadlock. The rollouts below wait instead.
-helm upgrade --install airflow airflow --repo https://airflow.apache.org \
-  --version "$AIRFLOW_CHART_VERSION" -n "$NS" -f k8s/helm/airflow-values.yaml \
+airflow_chart=$(chart airflow "$AIRFLOW_CHART_VERSION" https://airflow.apache.org \
+  "https://dlcdn.apache.org/airflow/helm-chart/$AIRFLOW_CHART_VERSION/airflow-$AIRFLOW_CHART_VERSION.tgz")
+helm upgrade --install airflow "$airflow_chart" -n "$NS" -f k8s/helm/airflow-values.yaml \
   --set-string images.airflow.tag="$code_hash" \
   --set-string createUserJob.defaultUser.username="${AIRFLOW_ADMIN_USER:-airflow}" \
   --set-file createUserJob.defaultUser.password="$password_file" \

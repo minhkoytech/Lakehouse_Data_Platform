@@ -49,7 +49,7 @@ set -a
 set +a
 
 log "Cluster"
-if kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
+if grep -qx "$CLUSTER" <<< "$(kind get clusters 2> /dev/null)"; then
   echo "kind cluster $CLUSTER already exists"
 else
   kind create cluster --config k8s/kind-cluster.yaml --wait 2m
@@ -98,7 +98,8 @@ for image in "${PUBLIC_IMAGES[@]}"; do
 done
 
 log "Namespace and secrets (from .env)"
-kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+# k8s/base owns the namespace (and its labels); this only makes sure it exists for the secrets.
+kubectl get namespace "$NS" > /dev/null 2>&1 || kubectl create namespace "$NS"
 apply_secret() { kubectl -n "$NS" create secret generic "$@" --dry-run=client -o yaml | kubectl apply -f -; }
 existing_secret() {
   kubectl -n "$NS" get secret "$1" -o "jsonpath={.data.$2}" 2> /dev/null | base64 -d 2> /dev/null || true

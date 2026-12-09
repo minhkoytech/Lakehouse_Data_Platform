@@ -1,0 +1,11 @@
+*
+!airflow/dags
+!jobs
+!dbt
+!contracts
+**/__pycache__
+**/*.pyc
+dbt/target
+dbt/logs
+dbt/dbt_packages
+dbt/.user.yml

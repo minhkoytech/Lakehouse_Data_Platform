@@ -1,0 +1,66 @@
+# Trino from the official chart (trino/trino 1.45.0, Trino 484): one coordinator and one
+# worker. The coordinator only plans queries; the worker runs them.
+image:
+  tag: "484"
+
+server:
+  workers: 1
+  config:
+    query:
+      maxMemory: "1600MB"
+
+coordinator:
+  jvm:
+    maxHeapSize: "1400M"
+  config:
+    nodeScheduler:
+      includeCoordinator: false
+    query:
+      maxMemoryPerNode: "512MB"
+  resources:
+    requests: { cpu: 100m, memory: 1536Mi }
+    limits: { memory: 2Gi }
+
+# The heap is 60% of the pod's memory. The JVM needs about 1.5 GB outside the heap: up to
+# 512 MB of code cache (ReservedCodeCacheSize in the chart's jvm.config), metaspace, G1's own
+# structures, thread stacks and direct buffers for exchanges and Parquet writes. The worker
+# was OOMKilled during dbt builds with 2560 MB of heap in 3 GiB, and again with 2800 MB in
+# 4 GiB, each time right after a full heap.
+worker:
+  jvm:
+    maxHeapSize: "2400M"
+  config:
+    query:
+      # Trino keeps 30% of the heap as headroom: 1600 MB + 720 MB fits in 2400 MB.
+      maxMemoryPerNode: "1600MB"
+  # Memory request equal to the limit: the worker never uses more than it reserved, so under
+  # memory pressure it is among the last pods the kubelet evicts.
+  resources:
+    requests: { cpu: 500m, memory: 4Gi }
+    limits: { memory: 4Gi }
+
+# Same catalog as infra/trino/catalog/lake.properties; the keys come from the Secret below.
+catalogs:
+  tpch: null
+  tpcds: null
+  lake: |
+    connector.name=iceberg
+    iceberg.catalog.type=rest
+    iceberg.rest-catalog.uri=http://iceberg-rest:8181
+    iceberg.rest-catalog.warehouse=s3://warehouse/
+    fs.s3.enabled=true
+    s3.endpoint=http://object-store:9000
+    s3.region=us-east-1
+    s3.path-style-access=true
+    s3.aws-access-key=${ENV:AWS_ACCESS_KEY_ID}
+    s3.aws-secret-key=${ENV:AWS_SECRET_ACCESS_KEY}
+
+envFrom:
+  - secretRef:
+      name: lakehouse-s3
+
+# Same host port as docker-compose.yml (k8s/kind-cluster.yaml maps 8090 to this NodePort).
+service:
+  type: NodePort
+  port: 8080
+  nodePort: 30090

@@ -1,0 +1,125 @@
+# Apache Airflow from the official chart (apache-airflow/airflow 1.22.0) with the
+# KubernetesExecutor: every task instance runs in a pod of its own, started for that task
+# and deleted after it. k8s/up.sh sets the image tag and the admin login.
+
+airflowVersion: "3.3.2"
+images:
+  airflow:
+    # infra/airflow/Dockerfile plus the DAGs, jobs, dbt project and contracts
+    # (k8s/images/airflow.Dockerfile). Tag set by k8s/up.sh from the code it contains.
+    repository: lakehouse-platform/airflow-k8s
+    pullPolicy: IfNotPresent
+
+executor: KubernetesExecutor
+
+# Services are found by DNS name; no Docker-links-style environment variables in pods.
+enableServiceLinks: false
+
+# Metadata database: k8s/base/airflow-db.yaml instead of the bundled PostgreSQL.
+postgresql:
+  enabled: false
+data:
+  metadataSecretName: airflow-metadata
+
+# Created by k8s/up.sh, so a helm upgrade never rotates them under running tasks.
+fernetKeySecretName: airflow-fernet-key
+jwtSecretName: airflow-jwt
+apiSecretKeySecretName: airflow-api-secret-key
+
+createUserJob:
+  defaultUser:
+    email: airflow@example.com
+    firstName: Airflow
+    lastName: Admin
+    # username and password: from AIRFLOW_ADMIN_USER / AIRFLOW_ADMIN_PASSWORD in .env.
+
+# Same host port as docker-compose.yml (k8s/kind-cluster.yaml maps 8080 to this NodePort).
+apiServer:
+  service:
+    type: NodePort
+    ports:
+      - name: api-server
+        port: "{{ .Values.ports.apiServer }}"
+        nodePort: 30080
+  resources:
+    requests: { cpu: 100m, memory: 512Mi }
+    limits: { memory: 1536Mi }
+
+scheduler:
+  resources:
+    requests: { cpu: 250m, memory: 768Mi }
+    limits: { memory: 1536Mi }
+
+dagProcessor:
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { memory: 1Gi }
+
+# Task pods. Tasks are thin clients (Spark Connect, Trino, dbt against Trino): the heavy
+# lifting happens in the Spark executors and the Trino worker. Measured about 330 MiB each.
+# Requests are what the scheduler reserves: set near real use, so that three hourly loads
+# and both Spark executors fit on the node together (the CI runner has 4 CPUs and 16 GB);
+# the limits leave room for peaks.
+workers:
+  kubernetes:
+    resources:
+      requests: { cpu: 100m, memory: 384Mi }
+      limits: { memory: 1536Mi }
+
+# No DAG here defers to the triggerer, and the KubernetesExecutor needs neither Redis nor
+# StatsD: leaving them out saves about a gigabyte on a laptop.
+triggerer:
+  enabled: false
+statsd:
+  enabled: false
+
+# The DAGs are in the image, so git-sync stays off. The setting only opts in to the
+# chart's future default, which silences a deprecation warning on every install.
+dags:
+  gitSync:
+    recommendedProbeSetting: true
+redis:
+  enabled: false
+
+# Every Airflow container gets these, task pods included.
+extraEnvFrom: |
+  - configMapRef:
+      name: s3-client
+  - secretRef:
+      name: lakehouse-s3
+env:
+  # Read by DAG code. Same Service names as the Compose hostnames, so nothing in jobs/ or
+  # dbt/ knows which of the two it runs on.
+  - { name: SPARK_REMOTE, value: "sc://spark:15002" }
+  - { name: TRINO_HOST, value: trino }
+  - { name: TRINO_PORT, value: "8080" }
+  # dbt: build artefacts and logs go to /tmp in the task pod.
+  - { name: DBT_PROFILES_DIR, value: /opt/platform/dbt }
+  - { name: DBT_TARGET_PATH, value: /tmp/dbt/target }
+  - { name: DBT_LOG_PATH, value: /tmp/dbt/logs }
+  - { name: DBT_SEND_ANONYMOUS_USAGE_STATS, value: "false" }
+  - { name: DATACONTRACT_TRINO_USERNAME, value: data-contracts }
+  # Marquez is not part of the Kubernetes setup. The OpenLineage provider stays on (with no
+  # transport it would turn itself off and drop the macros gharchive_transform uses), and
+  # the events go nowhere. Point both at Marquez to collect them.
+  - { name: AIRFLOW__OPENLINEAGE__NAMESPACE, value: lakehouse }
+  - { name: AIRFLOW__OPENLINEAGE__TRANSPORT, value: '{"type": "noop"}' }
+  - { name: OPENLINEAGE__TRANSPORT__TYPE, value: noop }
+  # Task logs go to the airflow-logs bucket: a task's pod, and its local log file, is
+  # deleted when the task ends. The connection takes its keys from AWS_* above.
+  - name: AIRFLOW_CONN_OBJECT_STORE
+    value: '{"conn_type": "aws", "extra": {"endpoint_url": "http://object-store:9000", "region_name": "us-east-1"}}'
+
+config:
+  core:
+    dags_are_paused_at_creation: "True"
+    load_examples: "False"
+  logging:
+    remote_logging: "True"
+    remote_base_log_folder: s3://airflow-logs
+    remote_log_conn_id: object_store
+  kubernetes_executor:
+    # Keep a pod that fails as a pod (OOMKilled, image or volume errors) for `kubectl
+    # describe`. A task that raises still exits cleanly after reporting its state, so its pod
+    # is deleted either way; its log stays in the bucket.
+    delete_worker_pods_on_failure: "False"

@@ -57,8 +57,11 @@ fi
 kubectl config use-context "kind-$CLUSTER" > /dev/null
 
 log "Images"
-docker build -q -t "$SPARK_IMAGE" infra/spark
-docker build -q -t "$AIRFLOW_BASE_IMAGE" infra/airflow
+# No provenance attestation: it carries a timestamp, so every build, even one served from
+# cache, would get a new ID and be loaded into the cluster again.
+build() { docker build -q --provenance=false "$@"; }
+build -t "$SPARK_IMAGE" infra/spark
+build -t "$AIRFLOW_BASE_IMAGE" infra/airflow
 # Tag = hash of the base image and of the code baked in, so a code change gives a new tag and
 # the chart rolls every Airflow pod onto it; an unchanged tree reuses the image.
 code_hash=$(
@@ -69,14 +72,29 @@ code_hash=$(
   } | sha256sum | cut -c1-12
 )
 AIRFLOW_IMAGE="lakehouse-platform/airflow-k8s:$code_hash"
-docker build -q -t "$AIRFLOW_IMAGE" -f k8s/images/airflow.Dockerfile \
+build -t "$AIRFLOW_IMAGE" -f k8s/images/airflow.Dockerfile \
   --build-arg BASE_IMAGE="$AIRFLOW_BASE_IMAGE" .
-# kind nodes cannot see the host's images: copy them in (skipped when already there).
-kind load docker-image --name "$CLUSTER" "$SPARK_IMAGE" "$AIRFLOW_IMAGE"
+# kind nodes cannot see the host's images: copy them in, unless the node already has this
+# exact build. kind's own check compares IDs that never match with Docker's containerd image
+# store (manifest digest against config digest) and would copy gigabytes on every run.
+on_node() {
+  grep -q "$(docker image inspect --format '{{.Id}}' "$1")" <<< \
+    "$(docker exec "$CLUSTER-control-plane" ctr -n k8s.io images ls "name==docker.io/$1" 2> /dev/null)"
+}
+for image in "$SPARK_IMAGE" "$AIRFLOW_IMAGE"; do
+  on_node "$image" || kind load docker-image --name "$CLUSTER" "$image"
+done
+# Public images too when Docker has them, so the cluster does not download them again.
+# Docker Desktop's containerd image store keeps the index of every platform, which
+# `kind load docker-image` cannot import; an archive of one platform imports fine.
+arch=$(docker version --format '{{.Server.Arch}}')
 for image in "${PUBLIC_IMAGES[@]}"; do
-  if docker image inspect "$image" > /dev/null 2>&1; then
-    kind load docker-image --name "$CLUSTER" "$image"
-  fi
+  docker image inspect "$image" > /dev/null 2>&1 || continue
+  docker exec "$CLUSTER-control-plane" crictl inspecti "$image" > /dev/null 2>&1 && continue
+  archive=$(mktemp)
+  docker save --platform "linux/$arch" -o "$archive" "$image"
+  kind load image-archive --name "$CLUSTER" "$archive"
+  rm -f "$archive"
 done
 
 log "Namespace and secrets (from .env)"

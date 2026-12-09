@@ -3,21 +3,22 @@
 The batch half of the platform also runs on Kubernetes: the GH Archive pipeline (raw → bronze
 → dbt silver and gold) on a local [kind](https://kind.sigs.k8s.io/) cluster. Airflow and
 Trino come from their official Helm charts; storage, the catalog and Spark are plain
-manifests (Kustomize). Nothing in `airflow/dags/`, `jobs/` or `dbt/` changed to get there.
+manifests (Kustomize). Terraform deploys all of it ([terraform.md](terraform.md)). Nothing in
+`airflow/dags/`, `jobs/` or `dbt/` changed to get there.
 
 ```bash
 cp .env.example .env    # if you have not already; set the secrets
 docker compose stop     # same host ports, and the memory is needed
-k8s/up.sh               # cluster, images, secrets, manifests, charts (about 10 minutes the first time)
+k8s/up.sh               # Terraform: the cluster, then secrets, manifests and charts; images in between
 k8s/smoke.sh            # platform_smoke_test through the KubernetesExecutor
 k8s/down.sh             # delete the cluster and its data
 ```
 
-Needs Docker, kind, kubectl and Helm (on Windows: `winget install Kubernetes.kind Helm.Helm`;
-kubectl comes with Docker Desktop), and a 16 GB Docker VM: the pods peak at about 11 GB. The
-UIs are on the same ports as with Compose: Airflow on 8080, Trino on 8090, RustFS on 9001,
-the Spark UI on 4040. `k8s/up.sh` is safe to run again after any change: with nothing
-changed it takes under a minute and restarts nothing.
+Needs Docker, kind, kubectl and Terraform (on Windows: `winget install Kubernetes.kind
+Hashicorp.Terraform`; kubectl comes with Docker Desktop), and a 16 GB Docker VM: the pods
+peak at about 11 GB. The UIs are on the same ports as with Compose: Airflow on 8080, Trino
+on 8090, RustFS on 9001, the Spark UI on 4040. `k8s/up.sh` is safe to run again after any
+change: with nothing changed, Terraform plans no change and nothing restarts.
 
 ## What runs where
 
@@ -43,14 +44,14 @@ flowchart LR
 | | Docker Compose | Kubernetes |
 |---|---|---|
 | Object storage | `object-store` container | StatefulSet with a volume (`k8s/base/object-store.yaml`) |
-| Buckets | `storage-init` container | Job, run again by every `up.sh` |
+| Buckets | `storage-init` container | Job, replaced when its manifest changes |
 | Iceberg REST catalog | container, SQLite on a volume | Deployment, one replica, `Recreate` updates, SQLite on a volume |
 | Spark | Spark Connect, `local[*]`: executors are threads in one JVM | Spark Connect server pod is the driver; executors are pods it starts on demand (0 to 2) |
 | Trino | one node | chart `trino/trino`: a coordinator and a worker |
 | Airflow | LocalExecutor, three containers | chart `apache-airflow/airflow`, KubernetesExecutor: a pod per task |
 | DAG and job code | bind mounts | baked into the Airflow image; the tag is a hash of the code |
 | Task logs | a volume | the `airflow-logs` bucket (remote logging) |
-| Secrets | `.env` | Kubernetes Secrets, created from `.env` by `up.sh` |
+| Secrets | `.env` | Kubernetes Secrets, created from `.env` by Terraform (write-only) |
 
 ## Design decisions
 
@@ -78,17 +79,18 @@ flowchart LR
   and `contracts/` are copied into an image built on top of the Compose one
   (`k8s/images/airflow.Dockerfile`). Its tag is a hash of that code and of the base image:
   every pod runs exactly the code of its tag, a change rolls Airflow onto a new tag, and
-  going back is a `helm rollback`. git-sync would be one more moving part, and pods could
+  going back is running `up.sh` on the previous commit. git-sync would be one more moving part, and pods could
   run different commits for a while.
 - **Task logs in object storage.** The KubernetesExecutor deletes each task's pod, and with
   it the local log file, so Airflow writes task logs to the `airflow-logs` bucket. The UI
   reads them from there.
-- **Helm without `--wait` for Airflow.** The chart migrates the database in a post-install
-  hook, and the Airflow pods wait for the migration; `helm --wait` would wait for the pods
-  first and never finish. `up.sh` waits on the rollouts instead.
-- **Secrets never touch the repository.** `up.sh` creates them from `.env`. Keys left empty
-  there (the Fernet key) are generated once and kept, because a new Fernet key would make
-  the connections already stored in the database unreadable.
+- **Helm does not wait for Airflow.** The chart migrates the database in a post-install
+  hook, and the Airflow pods wait for the migration; waiting for the pods first would never
+  finish. `up.sh` waits on the rollouts after Terraform's apply.
+- **Secrets never touch the repository.** Terraform creates them from `.env`, and keeps them
+  out of its own state too ([terraform.md](terraform.md)). Keys left empty there (the Fernet
+  key) are generated once and kept, because a new Fernet key would make the connections
+  already stored in the database unreadable.
 - **Memory is set explicitly, everywhere.** Every container has a memory limit, and requests
   set near what it was measured to use: the scheduler places pods by requests, and with the
   first, generous ones (92% of the node reserved) the second Spark executor waited in
@@ -179,8 +181,7 @@ pod. On failure it prints the pods, recent events and the logs of every componen
 - **The catalog is SQLite on a volume.** Apache Polaris, Lakekeeper or Glue would replace it,
   as in the Compose setup.
 - **Secrets are plain Kubernetes Secrets.** In production they would come from Vault or a
-  cloud secret manager through the External Secrets Operator, and the admin password would
-  not pass through Helm values.
+  cloud secret manager through the External Secrets Operator.
 - **No ingress, TLS, NetworkPolicies or autoscaling.** The ports are NodePorts bound to
   127.0.0.1 by kind.
 - **Batch only.** The streaming half (Postgres, Debezium, Redpanda, Flink, ClickHouse) and the

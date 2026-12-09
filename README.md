@@ -2,7 +2,7 @@
 
 A local, production-shaped data platform for batch and streaming pipelines: S3-compatible
 storage, an Apache Iceberg lakehouse, Spark, Trino and Airflow, in Docker Compose. The batch
-lakehouse also runs on Kubernetes.
+lakehouse also runs on Kubernetes, deployed with Terraform.
 
 > **Status: GitHub Archive batch lakehouse running end to end** (hourly ingest into bronze,
 > dbt silver and gold, nightly Iceberg maintenance), scale-tested on a 5.2-million-event day
@@ -17,7 +17,8 @@ lakehouse also runs on Kubernetes.
 > **Batch lakehouse on Kubernetes**: a kind cluster with the official Airflow
 > (KubernetesExecutor, a pod per task) and Trino charts, and Spark executors as pods. GH
 > Archive runs end to end on it, and a kind smoke test runs in CI
-> ([docs/kubernetes.md](docs/kubernetes.md)).
+> ([docs/kubernetes.md](docs/kubernetes.md)). **Deployed with Terraform**: the cluster, then
+> everything in it, with no secret in a plan or in the state ([docs/terraform.md](docs/terraform.md)).
 
 ## Architecture
 
@@ -74,9 +75,9 @@ Logins are in `.env`: the S3 keys for the RustFS console, and `AIRFLOW_ADMIN_USE
 
 - About 10 GB of free disk for images. The first Spark build downloads about 600 MB of jars,
   mostly the AWS SDK bundle.
-- For Kubernetes only: [kind](https://kind.sigs.k8s.io/) and [Helm](https://helm.sh/)
-  (Windows: `winget install Kubernetes.kind Helm.Helm`), and kubectl, which Docker Desktop
-  includes.
+- For Kubernetes only: [kind](https://kind.sigs.k8s.io/) and
+  [Terraform](https://developer.hashicorp.com/terraform) 1.11 or later (Windows: `winget
+  install Kubernetes.kind Hashicorp.Terraform`), and kubectl, which Docker Desktop includes.
 
 ## Quick start
 
@@ -522,7 +523,7 @@ unchanged on a local [kind](https://kind.sigs.k8s.io/) cluster, on the same host
 
 ```bash
 docker compose stop   # same ports, and the memory is needed
-k8s/up.sh             # cluster, images, secrets, manifests and Helm charts; safe to run again
+k8s/up.sh             # Terraform: cluster, then secrets, manifests, charts; safe to run again
 k8s/smoke.sh          # platform_smoke_test: a pod per task, the Spark write on executor pods
 k8s/down.sh           # delete the cluster and its data
 ```
@@ -542,6 +543,27 @@ k8s/down.sh           # delete the cluster and its data
 - **Found along the way:** Trino's worker was OOMKilled during dbt builds with the heap at
   80% of its pod, as on Compose: the JVM needs about 1.5 GB outside the heap. It now runs at
   60%.
+
+### Terraform
+
+Full write-up: [docs/terraform.md](docs/terraform.md). `k8s/up.sh` applies two Terraform
+configurations: `terraform/cluster` (the kind cluster, from `k8s/kind-cluster.yaml`), then
+`terraform/platform` (secrets, the `k8s/base` manifests with server-side apply, and the two
+Helm charts), building and loading the images in between.
+
+- **Two configurations**: providers cannot be configured from a cluster created in the same
+  run, and the cluster (rarely changed, data lost when replaced) has a different lifecycle
+  from what runs in it. `up.sh` refuses a plan that would replace the cluster.
+- **No secret in a plan or in the state**: secrets from `.env` are ephemeral variables, passed
+  only to write-only arguments; generated keys come from ephemeral `random_bytes`. Checked
+  after a real apply: none of the seven values is in any state or plan file.
+- **Hand edits show up and are undone**: `k8s/base` goes through server-side apply, with
+  drift found by a dry run. The first provider tried (kbst/kustomization) missed a hand edit
+  entirely, so it was replaced.
+- **Tested without a cluster**: `terraform test` with mocked providers (for example, every
+  host port stays on 127.0.0.1), tflint, and `tests/test_terraform.py`, which checks that
+  Terraform creates every secret the manifests and charts read. Providers are pinned and
+  locked for Linux, Windows and macOS.
 
 ## Profiles
 
@@ -588,6 +610,9 @@ k8s/down.sh           # delete the cluster and its data
 - **KubernetesExecutor on Kubernetes.** A pod per task isolates memory and failures and
   leaves nothing idle between runs, at the cost of 10 to 30 seconds of pod startup per task:
   a good trade for hourly batches, a poor one for many tasks of a few seconds.
+- **Secrets out of Terraform's state.** Ephemeral variables and write-only arguments
+  (Terraform 1.11) keep every secret out of plans and state files. The price is that
+  Terraform cannot detect a secret changed by hand in the cluster.
 
 ## Repository layout
 
@@ -615,16 +640,20 @@ observability/       data exporter: freshness, latency, Iceberg tables, contract
 lineage/             streaming lineage as code (streaming.yml) and the script that sends it
 contracts/           data contracts (ODCS) and the breaking-change check
 k8s/                 Kubernetes: kind cluster config, up/smoke/down scripts
+terraform/cluster/   Terraform: the kind cluster
+terraform/platform/  Terraform: secrets, k8s/base (server-side apply), the Airflow and Trino charts
 k8s/base/            Kustomize manifests: RustFS, bucket Job, Iceberg REST, Spark Connect and its
                      RBAC, Airflow's Postgres
 k8s/helm/            values for the official Airflow and Trino charts
 k8s/images/          Airflow image with the DAGs, jobs, dbt project and contracts baked in
 docs/                observability, lineage and contracts (observability.md); runbooks.md;
-                     the batch lakehouse on Kubernetes (kubernetes.md)
+                     the batch lakehouse on Kubernetes (kubernetes.md) and its Terraform
+                     (terraform.md)
 docs/images/         screenshots used in this README and the docs
 tests/               unit tests and DAG integrity tests (run in CI)
 .github/workflows/   CI: ruff, compose validation, dbt parse, tests, promtool and amtool,
-                     data contracts, a kind cluster with the smoke test
+                     data contracts, Terraform (fmt, validate, tflint, test), a kind
+                     cluster with the smoke test
 ```
 
 ## Troubleshooting
@@ -635,8 +664,11 @@ tests/               unit tests and DAG integrity tests (run in CI)
 - **The Spark build fails with "HADOOP_VERSION ... does not match".** The Spark base image
   changed. Update `HADOOP_VERSION` and `AWS_SDK_VERSION` in `infra/spark/Dockerfile`.
 - **Start from scratch.** `docker compose down -v` deletes every volume, and with them all data.
-- **`kind create cluster` fails with "port is already allocated".** The Compose stack still
-  holds the ports: `docker compose stop`, then run `k8s/up.sh` again.
+- **Creating the kind cluster fails with "port is already allocated".** The Compose stack
+  still holds the ports: `docker compose stop`, then run `k8s/up.sh` again.
+- **Creating the kind cluster fails because it already exists.** A cluster made outside
+  Terraform (for example by an older `k8s/up.sh`) is not in its state: delete it with
+  `kind delete cluster --name lakehouse`, then run `k8s/up.sh`.
 - **A pod on Kubernetes is not starting.** `kubectl -n lakehouse describe pod <pod>` shows why
   (image, memory, volume); `kubectl -n lakehouse logs <pod>` shows its log.
 
@@ -655,3 +687,5 @@ tests/               unit tests and DAG integrity tests (run in CI)
   (OpenLineage, Marquez) and data contracts (ODCS)
 - [x] Kubernetes: the batch lakehouse on kind with the official Airflow and Trino charts,
   the KubernetesExecutor and Spark executors as pods
+- [x] Terraform: the cluster and everything in it, secrets kept out of the state, tested with
+  mocked providers in CI
